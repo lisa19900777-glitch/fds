@@ -1,0 +1,4901 @@
+import os
+import re
+import time
+import json
+import sys
+import random
+import string
+import asyncio
+import logging
+import threading
+import functools
+import webbrowser  # 用于未安装DrissionPage时的回退方案
+import tkinter as tk
+import socket  # 用于网络检测
+from tkinter import ttk, scrolledtext, messagebox
+from datetime import datetime, timedelta, timezone, date
+from collections import deque, defaultdict
+from typing import Dict, Set, List, Optional, Tuple
+
+# Telethon Imports
+from telethon import TelegramClient, events
+from telethon.tl.functions.messages import (
+    GetInlineBotResultsRequest, SendInlineBotResultRequest, ImportChatInviteRequest,
+    ToggleDialogPinRequest, CheckChatInviteRequest, UpdateDialogFilterRequest,
+    DeleteHistoryRequest, GetDialogFiltersRequest
+)
+from telethon.tl.functions.channels import (
+    JoinChannelRequest, GetParticipantRequest, LeaveChannelRequest
+)
+# 🟢 [修改点] 引入 BlockRequest 用于举报后拉黑
+from telethon.tl.functions.contacts import ToggleTopPeersRequest, BlockRequest, UnblockRequest
+from telethon.tl.functions.users import GetFullUserRequest
+
+# Try to import ResetTopPeersRequest if available (not in all Telethon versions)
+try:
+    from telethon.tl.functions.contacts import ResetTopPeersRequest
+except Exception:
+    ResetTopPeersRequest = None
+
+# 🟢 Stories 相关引用
+try:
+    from telethon.tl.functions.stories import SendStoryRequest
+except ImportError:
+    SendStoryRequest = None  # 兼容旧版本
+
+from telethon.tl.types import (
+    MessageEntityTextUrl, MessageEntityUrl, MessageEntityMention, MessageEntityMentionName,
+    User, Channel, InputPeerUser, InputPeerChannel, InputPeerNotifySettings,
+    InputPrivacyKeyStatusTimestamp, InputPrivacyKeyPhoneNumber, InputPrivacyKeyForwards, InputPrivacyKeyPhoneCall,
+    InputPrivacyValueAllowAll, InputPrivacyValueAllowContacts, InputPrivacyValueDisallowAll,
+    AccountDaysTTL, DialogFilter,
+    InputReportReasonSpam, InputReportReasonViolence, InputReportReasonPornography,
+    InputReportReasonFake, InputReportReasonIllegalDrugs, InputReportReasonPersonalDetails, InputReportReasonOther,
+    InputMediaUploadedPhoto
+)
+from telethon.tl.functions.photos import UploadProfilePhotoRequest
+from telethon.tl.functions.account import (
+    UpdateProfileRequest, UpdateUsernameRequest, SetPrivacyRequest, GetAuthorizationsRequest,
+    ResetAuthorizationRequest, SetAccountTTLRequest, ReportPeerRequest
+)
+from telethon.errors import (
+    FloodWaitError, PeerIdInvalidError, UsernameInvalidError,
+    ChannelPrivateError, InviteHashExpiredError, UserAlreadyParticipantError,
+    UserPrivacyRestrictedError, UserRestrictedError, UserDeactivatedError, PeerFloodError,
+    InputUserDeactivatedError, UsernameOccupiedError, PasswordHashInvalidError,
+    SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError
+)
+
+try:
+    from telethon.errors.rpcerrorlist import FrozenMethodInvalidError
+except ImportError:
+    class FrozenMethodInvalidError(Exception): pass
+
+# 尝试引入 DrissionPage 用于过 Cloudflare 验证
+try:
+    from DrissionPage import ChromiumPage, ChromiumOptions
+    HAS_DRISSION = True
+except ImportError:
+    HAS_DRISSION = False
+    print("提示: 未安装 DrissionPage，真人验证环节将需要手动点击。建议运行 'pip install DrissionPage'")
+
+# 引入 Pillow 库用于图像处理
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    HAS_PILLOW = True
+except ImportError:
+    HAS_PILLOW = False
+    print("警告: 未安装 Pillow 库。头像设置功能将无法使用。请运行 'pip install Pillow'。")
+
+#        📝 日志过滤 (Handler级拦截)
+class TypeNotFoundFilter(logging.Filter):
+    def filter(self, record):
+        msg = str(record.msg)
+        exc = str(record.exc_info) if record.exc_info else ""
+        if "TypeNotFoundError" in msg or "TypeNotFoundError" in exc:
+            return False
+        return True
+
+class ConnectionErrorFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+        except:
+            msg = str(record.msg)
+
+        block_list = [
+            "WinError 64",
+            "指定的网络名不再可用",
+            "Server closed",
+            "ConnectionResetError",
+            "Attempt",
+            "connecting failed",
+            "TimeoutError",
+            "Security error",
+            "very old message",
+            "Too many messages",
+            "Review your socket"
+        ]
+
+        if any(x in msg for x in block_list):
+            return False
+        return True
+
+#                全局配置与变量
+CONFIG_FILE = "config.json"
+DEVICE_MAP_FILE = "device_fingerprints.json"
+PROXY_MAP_FILE = "proxy_bindings.json"
+GLOBAL_STATS_FILE = "global_stats.json"
+DAILY_STATS_FILE = "daily_stats.json"
+PERMANENT_BLOCKLIST_FILE = "permanent_blocklist.json"
+WATCHERS_FILE = "watchers.json"
+LOGIN_SESSIONS_FILE = "login_sessions.json"
+
+# 🟢 新增：离线自动回复计数器 (内存存储)
+PRIVATE_REPLY_COUNTER = {}
+
+# 🟢 新增：重复监控计数器 (存储用户发送次数和时间)
+REPEAT_MONITOR_CACHE = {}
+
+ui_root = None
+log_widget = None
+account_tree = None
+
+# 顶部标签
+lbl_status = None
+manual_status_label = None
+main_loop = None
+
+account_states = {}
+frozen_accounts = {}
+dead_accounts = set()
+account_restriction_dates = {}
+
+# 🟢 哨兵列表
+active_watchers = set()
+WATCHER_LOCK = asyncio.Lock()
+
+# 🟢 去重与过滤数据结构
+USER_ACTIVITY_LOG = defaultdict(list)
+DYNAMIC_BLOCK_LIST = set()
+ACTIVITY_LOCK = asyncio.Lock()
+
+# 任务状态常量
+TASK_SUCCESS = 0
+TASK_RETRY = 1
+TASK_DROP = 2
+
+# 日志节流控制
+LAST_BUSY_LOG_TIME = 0
+
+#                文案与生成库
+NAMES_POOL = ["James", "John", "Robert", "Michael", "William", "David", "Richard", "Joseph", "Thomas", "Charles", "Christopher", "Daniel", "Matthew", "Anthony", "Donald", "Mark", "Paul", "Steven", "Andrew", "Kenneth"]
+SURNAMES_POOL = ["Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia", "Miller", "Davis", "Rodriguez", "Martinez", "Hernandez", "Lopez", "Gonzalez", "Wilson", "Anderson", "Thomas", "Taylor", "Moore", "Jackson", "Martin"]
+CHINESE_CHAR_POOL = "的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经十三之进着等部度家电力里如水化高自二理起小物现实加量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并第"
+
+APPEAL_REASONS = [
+    "I believe my account was limited by mistake. I only send messages to people I know.",
+    "I have not violated any terms of service. Please review my account activity.",
+    "I think my account was flagged incorrectly by the automated system.",
+    "Please restore my account, I use Telegram for personal communication only.",
+    "I was added to a group and sent a message, maybe that was reported by mistake."
+]
+
+DISCOVERY_TEXTS = [
+    "I found it on the App Store while looking for a secure messenger.",
+    "My friends recommended Telegram for its speed and privacy.",
+    "I saw an advertisement online and decided to try it.",
+    "My colleagues use it for work communication.",
+    "I read about it in a tech blog."
+]
+
+USAGE_TEXTS = [
+    "I use it mainly to chat with my family and close friends.",
+    "I follow news channels and tech blogs.",
+    "I use it for group chats with my classmates.",
+    "I use the saved messages feature for notes and file transfer.",
+    "I mostly read channels and rarely send messages to strangers."
+]
+
+BIO_TEMPLATES = [
+    "Life is a journey, not a destination.",
+    "Simplicity is the ultimate sophistication.",
+    "Dream big, work hard.",
+    "Creating my own sunshine.",
+    "Digital nomad & Tech enthusiast.",
+    "Just here for the memes.",
+    "Available for freelance work.",
+    "Coffee lover ☕",
+    "Stay hungry, stay foolish.",
+    "Crypto & Blockchain observer."
+]
+
+FOLDER_NAMES = ["Work", "Personal", "News", "Crypto", "Study", "Friends", "Project", "Family"]
+
+def get_random_name():
+    return f"{random.choice(NAMES_POOL)} {random.choice(SURNAMES_POOL)}"
+
+def get_random_email(name):
+    clean_name = name.lower().replace(" ", ".")
+    domains = ["gmail.com", "outlook.com", "yahoo.com", "icloud.com"]
+    return f"{clean_name}{random.randint(10, 999)}@{random.choice(domains)}"
+
+def get_random_chinese(count=1):
+    return "".join(random.choices(CHINESE_CHAR_POOL, k=count))
+
+def get_random_suffix(count=2):
+    return "".join(random.choices(string.ascii_lowercase + string.digits, k=count))
+
+#                线程安全变量
+GLOBAL_STATS = {
+    "total_accounts": 0,
+    "proxy_count": 0,
+    "online": 0,
+    "banned": 0,
+    "limited": 0,
+    "invalid": 0,
+    "sent_human": 0,
+    "sent_bot": 0,
+    "total_sent_today": 0
+}
+GLOBAL_STATS_LOCK = threading.Lock()
+
+RR_INDEX = 0
+RR_LOCK = asyncio.Lock()
+
+PROXY_RR_INDEX = 0
+PROXY_RR_LOCK = asyncio.Lock()
+
+SYSTEM_RUNNING = True
+SEND_EVENT = asyncio.Event()
+MONITOR_EVENT = asyncio.Event()
+
+MANUAL_COUNTERS = {"total": 0, "done": 0}
+MANUAL_COUNTERS_LOCK = threading.Lock()
+
+MAX_CONCURRENCY = 1
+concurrency_sem = None
+
+LOGIN_CONCURRENCY = 10
+SEND_TASK_CONCURRENCY = 2
+API_QUERY_CONCURRENCY = 2
+
+send_task_sem = None
+api_query_sem = None
+
+ENTITY_CACHE = {}
+CACHE_LOCK = asyncio.Lock()
+message_dedup_cache = deque(maxlen=2000)
+queues = {}
+consecutive_failures = defaultdict(int)
+
+FILE_OPERATION_LOCK = asyncio.Lock()
+CACHE_FILE_LOCK = asyncio.Lock()
+
+_monitor_active = False
+_sender_active = False
+CONTROL_STATE_LOCK = asyncio.Lock()
+
+#            🎭 指纹库
+DEVICE_PROFILES = []
+ios_models = ["iPhone 11", "iPhone 11 Pro", "iPhone 12", "iPhone 12 Mini", "iPhone 13", "iPhone 13 Pro Max", "iPhone 14", "iPhone 14 Plus", "iPhone 14 Pro", "iPhone 15", "iPhone 15 Pro", "iPhone SE (3rd gen)"]
+ios_versions = ["15.6", "16.0.2", "16.1.1", "16.3", "16.5.1", "16.6", "17.0.3", "17.1.1", "17.2", "17.4.1"]
+for i in range(40):
+    DEVICE_PROFILES.append({"model": random.choice(ios_models), "system": f"iOS {random.choice(ios_versions)}", "app": f"{random.choice(['9.6.2', '10.0.1', '10.1', '10.2', '10.8'])}", "lang": random.choice(["en", "en-US", "zh-hans", "ru"])})
+
+android_models = ["Samsung Galaxy S22", "Samsung S23 Ultra", "Google Pixel 6", "Google Pixel 7 Pro", "Google Pixel 8", "Xiaomi 13", "OnePlus 11", "Sony Xperia 1 V"]
+android_versions = ["11", "12", "13", "14"]
+for i in range(40):
+    DEVICE_PROFILES.append({"model": random.choice(android_models), "system": f"Android {random.choice(android_versions)}", "app": f"{random.choice(['9.5.6', '10.0.5', '10.3.2', '10.9.1'])}", "lang": random.choice(["en", "en-US", "zh-CN"])})
+
+mac_models = ["MacBook Pro 14-inch (M1)", "MacBook Pro 16-inch (M2 Max)", "MacBook Air (M2)", "iMac 24-inch"]
+mac_versions = ["macOS 13.5.2", "macOS 14.1.1", "macOS 14.4.1"]
+win_versions = ["Windows 10 Pro", "Windows 11 Home", "Windows 10 Enterprise"]
+for i in range(12): DEVICE_PROFILES.append({"model": random.choice(mac_models), "system": random.choice(mac_versions), "app": "10.8.2", "lang": "en-US"})
+for i in range(8): DEVICE_PROFILES.append({"model": "Desktop", "system": random.choice(win_versions), "app": "5.0.1", "lang": "en-US"})
+
+# ============================================================================
+# 🟢 修改：优化IP并发管理器，解决超时问题
+# ============================================================================
+class EnhancedIPConcurrencyManager:
+    """优化版IP并发管理器，解决超时问题"""
+    
+    def __init__(self, max_per_ip: int = 1, timeout: int = 30):
+        self.max_per_ip = max_per_ip
+        self.timeout = timeout
+        self.semaphores: Dict[str, asyncio.Semaphore] = {}
+        self.semaphore_lock = asyncio.Lock()
+        
+    def get_ip_key(self, proxy_cfg: Optional[dict]) -> str:
+        """获取代理的唯一标识"""
+        if not proxy_cfg:
+            return "direct"
+        return f"{proxy_cfg.get('ip', '')}:{proxy_cfg.get('port', '')}"
+    
+    async def acquire(self, proxy_cfg: Optional[dict], session_name: str = "") -> bool:
+        """获取IP并发许可"""
+        ip_key = self.get_ip_key(proxy_cfg)
+        
+        async with self.semaphore_lock:
+            if ip_key not in self.semaphores:
+                self.semaphores[ip_key] = asyncio.Semaphore(self.max_per_ip)
+        
+        sem = self.semaphores[ip_key]
+        
+        try:
+            # 增加超时时间，并优化日志输出
+            await asyncio.wait_for(sem.acquire(), timeout=self.timeout)
+            logging.debug(f"✅ [{session_name}] 获取IP并发许可: {ip_key}")
+            return True
+        except asyncio.TimeoutError:
+            logging.warning(f"⏰ [{session_name}] IP并发超时: {ip_key} (等待{self.timeout}秒)")
+            # 尝试清理可能的死锁
+            if ip_key in self.semaphores:
+                try:
+                    sem.release()  # 尝试释放一个信号量
+                except ValueError:
+                    pass
+            return False
+        except Exception as e:
+            logging.error(f"❌ [{session_name}] 获取IP并发许可失败: {e}")
+            return False
+    
+    async def release(self, proxy_cfg: Optional[dict], session_name: str = ""):
+        """释放IP并发许可"""
+        ip_key = self.get_ip_key(proxy_cfg)
+        
+        async with self.semaphore_lock:
+            if ip_key in self.semaphores:
+                try:
+                    self.semaphores[ip_key].release()
+                    logging.debug(f"🔓 [{session_name}] 释放IP并发许可: {ip_key}")
+                except ValueError:
+                    # 信号量已满，忽略
+                    pass
+
+# 全局IP并发管理器实例
+ip_concurrency_manager = EnhancedIPConcurrencyManager(max_per_ip=1, timeout=30)
+
+# ============================================================================
+# 🟢 修改：优化代理管理器
+# ============================================================================
+class ProxyManager:
+    """代理管理器：优化版本，支持更好的负载均衡"""
+    
+    def __init__(self):
+        self._proxies_cache = None
+        self._last_load_time = 0
+        self._cache_ttl = 300  # 缓存5分钟
+        self._lock = asyncio.Lock()
+        self._proxy_stats = {}  # 代理使用统计
+        self._proxy_index = {}  # 会话名到代理的映射
+        
+    async def load_proxies(self, force_reload=False):
+        """加载代理列表，支持缓存"""
+        async with self._lock:
+            current_time = time.time()
+            
+            # 检查是否需要重新加载
+            if (force_reload or 
+                self._proxies_cache is None or 
+                current_time - self._last_load_time > self._cache_ttl):
+                
+                logging.info("🔄 重新加载代理列表...")
+                self._proxies_cache = self._load_proxies_from_file()
+                self._last_load_time = current_time
+                logging.info(f"📊 已加载 {len(self._proxies_cache)} 个代理到缓存")
+            
+            return self._proxies_cache
+    
+    def _load_proxies_from_file(self):
+        """从文件加载代理"""
+        path = "proxies.txt"
+        if not os.path.exists(path):
+            return []
+        
+        proxy_list = []
+        with open(path, "r", encoding="utf-8") as f:
+            for line_num, line in enumerate(f, 1):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                
+                try:
+                    # 移除协议头
+                    if "://" in line:
+                        line = line.split("://")[-1]
+                    
+                    # 解析不同格式
+                    parts = line.split(":")
+                    
+                    if len(parts) == 4:
+                        # ip:port:user:pass
+                        ip, port, user, password = parts
+                    elif len(parts) == 2:
+                        # ip:port
+                        ip, port, user, password = parts[0], parts[1], None, None
+                    elif "@" in line:
+                        # user:pass@ip:port
+                        auth_part, addr_part = line.split("@")
+                        user, password = auth_part.split(":") if ":" in auth_part else (auth_part, None)
+                        ip, port = addr_part.split(":") if ":" in addr_part else (addr_part, None)
+                    else:
+                        continue
+                    
+                    # 验证
+                    if not ip or not port:
+                        continue
+                    
+                    try:
+                        port = int(port)
+                    except ValueError:
+                        continue
+                    
+                    proxy_data = {
+                        "type": "socks5",
+                        "ip": ip.strip(),
+                        "port": port,
+                        "user": user.strip() if user else None,
+                        "pass": password.strip() if password else None
+                    }
+                    proxy_list.append(proxy_data)
+                    
+                except Exception as e:
+                    logging.warning(f"⚠️ 解析代理失败 (行 {line_num}): {line} - {e}")
+        
+        return proxy_list
+    
+    async def get_proxy_for_account(self, session_name, retry_count=0):
+        """为账号分配代理（智能分配）"""
+        proxies = await self.load_proxies()
+        if not proxies:
+            return None
+        
+        # 1. 检查是否有绑定代理
+        bound_proxy = get_bound_proxy(session_name, proxies)
+        if bound_proxy:
+            proxy_key = f"{bound_proxy['ip']}:{bound_proxy['port']}"
+            logging.debug(f"🔗 [{session_name}] 使用绑定代理: {proxy_key}")
+            return bound_proxy
+        
+        # 2. 检查是否已有分配的代理
+        if session_name in self._proxy_index:
+            proxy_key = self._proxy_index[session_name]
+            # 查找对应的代理
+            for proxy in proxies:
+                if f"{proxy['ip']}:{proxy['port']}" == proxy_key:
+                    return proxy
+        
+        # 3. 智能分配：选择使用次数最少的代理
+        proxy_stats = {}
+        for proxy in proxies:
+            key = f"{proxy['ip']}:{proxy['port']}"
+            proxy_stats[key] = self._proxy_stats.get(key, 0)
+        
+        if proxy_stats:
+            # 选择使用次数最少的代理
+            min_use_key = min(proxy_stats.keys(), key=lambda k: proxy_stats[k])
+            
+            # 更新统计
+            self._proxy_stats[min_use_key] = proxy_stats[min_use_key] + 1
+            self._proxy_index[session_name] = min_use_key
+            
+            # 查找对应的代理
+            for proxy in proxies:
+                if f"{proxy['ip']}:{proxy['port']}" == min_use_key:
+                    logging.debug(f"🤖 [{session_name}] 智能分配代理: {min_use_key}")
+                    return proxy
+        
+        # 4. 回退：随机分配
+        if proxies:
+            proxy = random.choice(proxies)
+            proxy_key = f"{proxy['ip']}:{proxy['port']}"
+            logging.debug(f"🎲 [{session_name}] 随机分配代理: {proxy_key}")
+            return proxy
+        
+        return None
+
+# 全局代理管理器实例
+proxy_manager = ProxyManager()
+
+# ============================================================================
+# 🟢 修改：优化Telegram API调用装饰器
+# ============================================================================
+def with_ip_concurrency(func):
+    """装饰器：确保Telegram API调用遵守IP并发限制"""
+    @functools.wraps(func)
+    async def wrapper(client, *args, **kwargs):
+        # 获取当前客户端使用的代理配置
+        proxy_cfg = None
+        if hasattr(client, '_proxy') and client._proxy:
+            # 解析Telethon的代理配置
+            proxy_cfg = {
+                'type': client._proxy[0],
+                'ip': client._proxy[1],
+                'port': client._proxy[2]
+            }
+        
+        # 获取会话名称（用于日志）
+        session_name = ""
+        for name, cli in client_instances.items():
+            if cli == client:
+                session_name = name
+                break
+        
+        # 尝试获取IP并发许可
+        acquired = await ip_concurrency_manager.acquire(proxy_cfg, session_name)
+        if not acquired:
+            # 如果获取失败，等待后重试一次
+            await asyncio.sleep(random.uniform(1, 2))
+            acquired = await ip_concurrency_manager.acquire(proxy_cfg, session_name)
+            
+        if not acquired:
+            raise asyncio.TimeoutError(f"IP并发许可获取超时: {proxy_cfg}")
+        
+        try:
+            # 执行API调用
+            return await func(client, *args, **kwargs)
+        finally:
+            # 确保释放IP并发许可
+            await ip_concurrency_manager.release(proxy_cfg, session_name)
+    
+    return wrapper
+
+# ============================================================================
+# 全局缺失变量与 UI-safe 弹窗 (修复)
+# ============================================================================
+failed_tasks = {}
+MAX_RETRY_COUNT = 3
+
+def ui_call(fn, *args, **kwargs):
+    """
+    在主线程（ui_root）执行回调。ui_root 可能在模块后面初始化为 Tk()。
+    如果 ui_root 不存在，直接同步执行。
+    """
+    try:
+        if ui_root:
+            ui_root.after(0, lambda: fn(*args, **kwargs))
+        else:
+            fn(*args, **kwargs)
+    except Exception:
+        try:
+            fn(*args, **kwargs)
+        except Exception:
+            pass
+
+def safe_showinfo(title, message):
+    ui_call(messagebox.showinfo, title, message)
+
+def safe_showwarning(title, message):
+    ui_call(messagebox.showwarning, title, message)
+
+def safe_showerror(title, message):
+    ui_call(messagebox.showerror, title, message)
+
+def get_base_dir():
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.argv[0]))
+    return os.path.dirname(os.path.abspath(__file__))
+
+# ============================================================================
+# 🟢 新增：smart_retry装饰器定义
+# ============================================================================
+def smart_retry(max_retries=2, base_delay=2.0,
+                retry_exceptions=(Exception,),
+                fatal_exceptions=(FloodWaitError, UserPrivacyRestrictedError,
+                                 UserRestrictedError, UserDeactivatedError,
+                                 ChannelPrivateError, PeerIdInvalidError)):
+    def decorator(func):
+        @functools.wraps(func)
+        async def wrapper(*args, **kwargs):
+            last_exception = None
+            for attempt in range(max_retries + 1):
+                try:
+                    return await func(*args, **kwargs)
+                except fatal_exceptions as e:
+                    raise e
+                except retry_exceptions as e:
+                    last_exception = e
+                    if attempt == max_retries: break
+                    delay = base_delay * (2 ** attempt) * random.uniform(0.9, 1.1)
+                    logger = logging.getLogger("Retry")
+                    logger.warning(f"⚠️ 第{attempt+1}次尝试失败: {type(e).__name__}, {delay:.1f}秒后重试...")
+                    await asyncio.sleep(delay)
+            # 确保循环结束后抛出异常
+            raise last_exception if last_exception else Exception("重试失败")
+        return wrapper
+    return decorator
+
+#            🔄 代理与设备管理
+def check_network_availability(host="1.1.1.1", port=53, timeout=3):
+    try:
+        socket.setdefaulttimeout(timeout)
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect((host, port))
+        return True
+    except Exception:
+        return False
+
+def get_proxy_key(proxy_cfg):
+    if not proxy_cfg:
+        return "direct"
+    return f"{proxy_cfg.get('ip', '')}:{proxy_cfg.get('port', '')}"
+
+async def get_round_robin_proxy(proxies):
+    global PROXY_RR_INDEX
+    if not proxies:
+        return None
+    async with PROXY_RR_LOCK:
+        proxy = proxies[PROXY_RR_INDEX % len(proxies)]
+        PROXY_RR_INDEX += 1
+    return proxy
+
+def get_sticky_device_config(session_name):
+    mapping = {}
+    try:
+        if os.path.exists(DEVICE_MAP_FILE):
+            try:
+                with open(DEVICE_MAP_FILE, 'r', encoding='utf-8') as f:
+                    mapping = json.load(f)
+            except Exception as e:
+                logging.debug(f"Ignored exception: {e}")
+
+        if session_name in mapping:
+            return mapping[session_name]
+
+        seed_val = sum(ord(c) for c in session_name)
+        index = seed_val % len(DEVICE_PROFILES)
+        new_profile = DEVICE_PROFILES[index]
+        mapping[session_name] = new_profile
+
+        try:
+            with open(DEVICE_MAP_FILE, 'w', encoding='utf-8') as f:
+                json.dump(mapping, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            logging.debug(f"Ignored exception: {e}")
+
+        return new_profile
+
+    except Exception as e:
+        logging.error(f"设备配置读取失败: {e}")
+        return random.choice(DEVICE_PROFILES)
+
+def get_bound_proxy(session_name, all_proxies):
+    if not all_proxies: return None
+    try:
+        mapping = {}
+        if os.path.exists(PROXY_MAP_FILE):
+            try:
+                with open(PROXY_MAP_FILE, 'r', encoding='utf-8') as f:
+                    mapping = json.load(f)
+            except Exception as e:
+                logging.debug(f"Ignored exception: {e}")
+
+        if session_name in mapping:
+            saved = mapping[session_name]
+            for p in all_proxies:
+                if p['ip'] == saved['ip'] and p['port'] == saved['port']:
+                    return p
+        return None
+    except Exception as e:
+        logging.error(f"代理绑定读取失败: {e}")
+        return None
+
+async def is_proxy_used_by_others(proxy_cfg, current_session_name):
+    """检查代理是否被其他账号使用"""
+    if not proxy_cfg:
+        return False
+    
+    if not os.path.exists(PROXY_MAP_FILE):
+        return False
+    
+    target_ip = proxy_cfg.get('ip')
+    target_port = str(proxy_cfg.get('port'))
+    
+    async with FILE_OPERATION_LOCK:
+        try:
+            with open(PROXY_MAP_FILE, 'r', encoding='utf-8') as f:
+                mapping = json.load(f)
+            
+            for s_name, p_data in mapping.items():
+                if s_name == current_session_name:
+                    continue
+                
+                if (str(p_data.get('ip')) == str(target_ip) and 
+                    str(p_data.get('port')) == str(target_port)):
+                    
+                    # 检查该账号是否在线
+                    if s_name in client_instances and client_instances[s_name].is_connected():
+                        logging.debug(f"🛡️ 代理 {target_ip}:{target_port} 被在线账号 [{s_name}] 使用")
+                        return True
+            
+            return False
+        except Exception as e:
+            logging.debug(f"检查代理使用情况失败: {e}")
+            return False
+
+async def delete_proxy_binding(session_name):
+    if not os.path.exists(PROXY_MAP_FILE): return
+    async with FILE_OPERATION_LOCK:
+        try:
+            with open(PROXY_MAP_FILE, 'r', encoding='utf-8') as f:
+                mapping = json.load(f)
+
+            if session_name in mapping:
+                del mapping[session_name]
+                with open(PROXY_MAP_FILE, 'w', encoding='utf-8') as f:
+                    json.dump(mapping, f, indent=2)
+        except Exception as e:
+            logging.debug(f"清除代理绑定失败: {e}")
+
+# ============================================================================
+# 🟢 新增：检查是否在群内函数
+# ============================================================================
+async def is_in_group(client, group_identifier: str) -> bool:
+    """
+    检查客户端是否在指定群组内
+    Args:
+        client: TelegramClient实例
+        group_identifier: 群组标识（用户名或邀请链接）
+    Returns:
+        bool: 是否在群内
+    """
+    try:
+        # 尝试获取群组实体
+        try:
+            entity = await client.get_entity(group_identifier)
+        except (ValueError, ChannelPrivateError) as e:
+            # 无法获取实体，可能不在群内或群组不存在
+            return False
+        
+        # 使用GetParticipantRequest检查是否在群内
+        try:
+            await client(GetParticipantRequest(channel=entity, participant=await client.get_me()))
+            return True
+        except Exception as e:
+            if "USER_NOT_PARTICIPANT" in str(e) or "CHANNEL_PRIVATE" in str(e):
+                return False
+            # 其他错误，记录但不影响判断
+            logging.debug(f"检查群组成员状态异常: {e}")
+            return False
+    except Exception as e:
+        logging.warning(f"检查是否在群内失败: {e}")
+        return False
+
+# ============================================================================
+# 🟢 修改：join_group_if_needed函数
+# ============================================================================
+async def join_group_if_needed(client, group_link, logger):
+    """
+    如果需要，加入群组（带并发控制）
+    """
+    if not group_link:
+        return False
+    
+    session_name = None
+    for name, cli in client_instances.items():
+        if cli == client:
+            session_name = name
+            break
+    
+    if not session_name:
+        return False
+    
+    # 检查账号状态
+    if session_name and (session_name in frozen_accounts or session_name in account_restriction_dates):
+        logger.info(f"⏸️ [{session_name}] 账号冻结/受限中，跳过进群检查")
+        return False
+    
+    try:
+        # 使用IP并发控制
+        proxy_cfg = None
+        if hasattr(client, '_proxy') and client._proxy:
+            proxy_cfg = {
+                'type': client._proxy[0],
+                'ip': client._proxy[1],
+                'port': client._proxy[2]
+            }
+        
+        # 获取IP并发许可
+        acquired = await ip_concurrency_manager.acquire(proxy_cfg, session_name)
+        if not acquired:
+            logger.warning(f"⚠️ [{session_name}] IP并发许可获取超时，跳过进群")
+            return False
+        
+        try:
+            # 首先检查是否已经在群内
+            if await is_in_group(client, group_link):
+                logger.info(f"✅ [{session_name}] 已在群内，无需重复加入")
+                return True
+            
+            # 不在群内，尝试加入
+            if '+' in group_link:
+                hash_val = group_link.split('+')[1]
+                try:
+                    await client(CheckChatInviteRequest(hash_val))
+                    await client(ImportChatInviteRequest(hash_val))
+                    logger.info(f"✅ [{session_name}] 入群成功: {hash_val}")
+                    return True
+                except UserAlreadyParticipantError:
+                    logger.info(f"✅ [{session_name}] 已在群内")
+                    return True
+                except FrozenMethodInvalidError:
+                    logger.warning(f"❌ [{session_name}] 账号冻结，无法入群")
+                    return False
+                except Exception as e:
+                    logger.error(f"❌ [{session_name}] 入群失败: {e}")
+                    return False
+            else:
+                username = group_link.split('/')[-1]
+                try:
+                    entity = await client.get_entity(username)
+                    await client(JoinChannelRequest(entity))
+                    logger.info(f"✅ [{session_name}] 入群成功: {username}")
+                    return True
+                except UserAlreadyParticipantError:
+                    logger.info(f"✅ [{session_name}] 已在群内")
+                    return True
+                except FrozenMethodInvalidError:
+                    logger.warning(f"❌ [{session_name}] 账号冻结，无法入群")
+                    return False
+                except Exception as e:
+                    logger.error(f"❌ [{session_name}] 进群失败: {e}")
+                    return False
+        finally:
+            # 释放IP并发许可
+            await ip_concurrency_manager.release(proxy_cfg, session_name)
+            
+    except Exception as e:
+        logger.error(f"❌ [{session_name}] 进群检测异常: {e}")
+        return False
+
+#            UI & 日志系统
+class TextHandler(logging.Handler):
+    def __init__(self, text_widget):
+        super().__init__()
+        self.text_widget = text_widget
+    def emit(self, record):
+        msg = self.format(record)
+        def append():
+            if self.text_widget:
+                self.text_widget.configure(state='normal')
+                self.text_widget.insert(tk.END, msg + '\n')
+                num_lines = int(self.text_widget.index('end-1c').split('.')[0])
+                if num_lines > 5000:
+                    self.text_widget.delete('1.0', f'{num_lines - 5000}.0')
+                self.text_widget.see(tk.END)
+                self.text_widget.configure(state='disabled')
+        if ui_root:
+            ui_root.after(0, append)
+
+def update_ui_status(session_name, status=None, sent_human=None, sent_bot=None, nickname=None, proxy_info=None, device_name=None):
+    if ui_root and account_tree:
+        def _update():
+            display_status = status or "等待连接"
+            if session_name in active_watchers:
+                display_status = "👀 正在监听 (哨兵)"
+
+            if not account_tree.exists(session_name):
+                account_tree.insert("", "end", iid=session_name, values=(
+                    session_name,
+                    nickname or "加载中...",
+                    device_name or "未知",
+                    proxy_info or "Direct",
+                    display_status,
+                    "数据统计(私信:0 | Bot:0)",
+                    "🗑️ 删除"
+                ))
+
+            current_values = list(account_tree.item(session_name, "values"))
+            if nickname: current_values[1] = nickname
+            if device_name: current_values[2] = device_name
+            if proxy_info: current_values[3] = proxy_info
+
+            # 只有当新状态不是空，且当前不是封号冻结状态（除非新状态也是更新这些状态），才更新
+            if "封号" not in current_values[4] and "冻结" not in current_values[4] and "受限" not in current_values[4]:
+                current_values[4] = display_status
+            elif status:  # 强制覆盖（如解封后）
+                if "正常" in status or "在线" in status:
+                    current_values[4] = status
+                # 如果是更新受限时间等，也允许覆盖
+                elif "限" in status or "冻" in status:
+                    current_values[4] = status
+
+            current_stats = current_values[5]
+            old_human = 0
+            old_bot = 0
+            try:
+                import re
+                m = re.search(r"私信:(\d+)", current_stats)
+                if m: old_human = int(m.group(1))
+                m2 = re.search(r"Bot:(\d+)", current_stats)
+                if m2: old_bot = int(m2.group(1))
+            except: pass
+
+            new_human = sent_human if sent_human is not None else old_human
+            new_bot = sent_bot if sent_bot is not None else old_bot
+            current_values[5] = f"数据统计(私信:{new_human} | Bot:{new_bot})"
+            account_tree.item(session_name, values=current_values)
+
+        ui_root.after(0, _update)
+
+def update_global_stats_ui():
+    if ui_root and account_tree:
+        def _update():
+            stats = recalculate_global_stats()
+            # 🟢 保存统计数据到文件
+            save_global_stats(stats)
+
+            account_tree.heading("账号", text=f"账号({stats['total_accounts']})")
+            account_tree.heading("代理IP", text=f"代理({stats['proxy_count']})")
+            status_text = f"在线{stats['online']}/封号{stats['banned']}/受限{stats['limited']}/无效{stats['invalid']}"
+            account_tree.heading("状态", text=status_text)
+            data_text = f"数据统计(私信:{stats['sent_human']} | Bot:{stats['sent_bot']})"
+            account_tree.heading("数据统计", text=data_text)
+        ui_root.after(0, _update)
+
+def update_status_msg(text, color="black"):
+    if ui_root and lbl_status:
+        ui_root.after(0, lambda: lbl_status.config(text=f"状态: {text}", fg=color))
+
+def update_manual_counter_ui():
+    if ui_root and manual_status_label:
+        async def _update():
+            async with MANUAL_COUNTERS_LOCK:
+                total = MANUAL_COUNTERS["total"]
+                done = MANUAL_COUNTERS["done"]
+                pending = total - done
+            ui_root.after(0, lambda: manual_status_label.config(
+                text=f"📊 任务队列: 总数 {total}  |  ✅ 已执行 {done}  |  ⏳ 待执行 {pending}"
+            ))
+
+        if main_loop:
+            asyncio.run_coroutine_threadsafe(_update(), main_loop)
+
+#        控制函数 (含联动修改)
+async def toggle_monitor_safe(active):
+    global _monitor_active
+    trigger_sender = False
+
+    async with CONTROL_STATE_LOCK:
+        _monitor_active = active
+        if main_loop:
+            if active:
+                main_loop.call_soon_threadsafe(MONITOR_EVENT.set)
+                logging.info("👁️ [调试] 监听标志已SET (哨兵开始工作)")
+
+                # 🟢 启动时加载已保存的哨兵
+                load_watchers()
+
+                asyncio.run_coroutine_threadsafe(maintain_watchers_task(), main_loop)
+
+                # 🟢 启动定时清洗任务
+                asyncio.run_coroutine_threadsafe(run_scheduled_filtering_task(), main_loop)
+
+                # 🟢 启动午夜分析任务
+                asyncio.run_coroutine_threadsafe(run_midnight_analysis_task(), main_loop)
+
+                global _sender_active
+                if not _sender_active:
+                    trigger_sender = True
+            else:
+                main_loop.call_soon_threadsafe(MONITOR_EVENT.clear)
+                logging.info("⏸️ [调试] 监听标志已CLEAR (停止捕获)")
+
+    if trigger_sender:
+        logging.info("🔗 [调试] 自动联动：检测到发送服务未开启，正在自动启动...")
+        await toggle_sender_safe(True)
+
+    return _monitor_active
+
+async def toggle_sender_safe(active):
+    global _sender_active
+    async with CONTROL_STATE_LOCK:
+        _sender_active = active
+        if main_loop:
+            if active:
+                main_loop.call_soon_threadsafe(SEND_EVENT.set)
+                logging.info("🚀 [调试] 发送标志已SET (队列开始处理)")
+            else:
+                main_loop.call_soon_threadsafe(SEND_EVENT.clear)
+                logging.info("⏸️ [调试] 发送标志已CLEAR (队列暂停)")
+    return _sender_active
+
+def toggle_monitor(active):
+    if main_loop:
+        asyncio.run_coroutine_threadsafe(toggle_monitor_safe(active), main_loop)
+    else:
+        logging.warning("主事件循环未初始化")
+
+def toggle_sender(active):
+    if main_loop:
+        asyncio.run_coroutine_threadsafe(toggle_sender_safe(active), main_loop)
+    else:
+        logging.warning("主事件循环未初始化")
+
+#        🟢 核心逻辑：哨兵-工兵 维护 (新增持久化)
+def load_watchers():
+    """加载持久化的哨兵列表"""
+    global active_watchers
+    if os.path.exists(WATCHERS_FILE):
+        try:
+            with open(WATCHERS_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+                asyncio.create_task(_update_watchers_async(saved))
+        except Exception as e:
+            logging.error(f"加载哨兵文件失败: {e}")
+
+async def _update_watchers_async(saved_list):
+    async with WATCHER_LOCK:
+        active_watchers.update(saved_list)
+    logging.info(f"📜 [系统] 已加载记忆的哨兵: {saved_list}")
+
+def save_watchers():
+    """保存哨兵列表到文件"""
+    try:
+        # 这里不需要 asyncio 锁，因为是 set -> list 转换
+        current_list = list(active_watchers)
+        with open(WATCHERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(current_list, f, indent=2)
+    except Exception as e:
+        logging.error(f"保存哨兵文件失败: {e}")
+
+async def maintain_watchers_task():
+    while SYSTEM_RUNNING:
+        if not MONITOR_EVENT.is_set():
+            await asyncio.sleep(2)
+            continue
+
+        try:
+            current_watchers = []
+
+            async with WATCHER_LOCK:
+                # 检查现有哨兵状态
+                for name in list(active_watchers):
+                    if name in dead_accounts or name in frozen_accounts or name not in client_instances or not client_instances[name].is_connected():
+                        logging.warning(f"⚠️ 哨兵 [{name}] 阵亡/失效，移除哨兵席位...")
+                        active_watchers.remove(name)
+                        update_ui_status(name, status="❌ 哨兵失效")
+                    else:
+                        current_watchers.append(name)
+
+                # 实时保存清理后的列表
+                save_watchers()
+
+            watcher_limit = config.get("watcher_limit", 2)
+            missing = watcher_limit - len(current_watchers)
+
+            if missing > 0:
+                logging.info(f"🔍 哨兵缺口: {missing}，正在寻找替补...")
+
+                candidates = []
+                for name, client in client_instances.items():
+                    if name not in dead_accounts and name not in frozen_accounts and name not in active_watchers and client.is_connected():
+                        candidates.append(name)
+
+                if candidates:
+                    new_recruits = random.sample(candidates, min(len(candidates), missing))
+
+                    for recruit in new_recruits:
+                        async with WATCHER_LOCK:
+                            active_watchers.add(recruit)
+                            save_watchers()  # 🟢 新增后保存
+
+                        logging.info(f"🛡️ 晋升 [{recruit}] 为新哨兵，正在进群...")
+                        update_ui_status(recruit, status="👀 晋升哨兵")
+
+                        # 🟢 修改：确保哨兵先入群再监听
+                        await asyncio.sleep(random.uniform(2, 5))
+                        client = client_instances[recruit]
+                        if WATCHER_GROUP:
+                            success = await join_group_if_needed(client, WATCHER_GROUP, logging.getLogger(recruit))
+                            if not success:
+                                logging.warning(f"⚠️ 哨兵 [{recruit}] 进群失败，移除哨兵资格")
+                                async with WATCHER_LOCK:
+                                    active_watchers.discard(recruit)
+                                update_ui_status(recruit, status="❌ 进群失败")
+                else:
+                    logging.warning("⚠️ 没有可用的账号晋升为哨兵！请检查账号库存。")
+
+        except Exception as e:
+            logging.error(f"❌ 哨兵维护任务异常: {e}")
+
+        await asyncio.sleep(10)
+
+#        🟢 频率限制与语种过滤
+def is_foreign_content(text):
+    """检测内容是否包含俄语(Cyrillic)或越南语特定字符"""
+    if not text: return False, ""
+
+    # 俄语 (Cyrillic) unicode 范围
+    if re.search(r'[\u0400-\u04FF]', text):
+        return True, "俄语"
+
+    # 越南语常用字符 (包含声调的元音等)
+    vietnamese_chars = r'[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]'
+    if re.search(vietnamese_chars, text):
+        return True, "越南语"
+
+    return False, ""
+
+async def try_click_block_button(message):
+    """尝试点击消息下方的[屏蔽]按钮"""
+    try:
+        if message.buttons:
+            for row in message.buttons:
+                for btn in row:
+                    if btn.text == "屏蔽":
+                        await message.click(text="屏蔽")
+                        return True
+    except Exception as e:
+        logging.debug(f"点击屏蔽失败: {e}")
+    return False
+
+async def check_and_block_user(client, message, user_id=None, username=None):
+    """核心过滤逻辑：检查黑名单、语种、频率，若违规通过点击按钮屏蔽"""
+    current_time = datetime.now(timezone.utc)
+
+    # 1. 优先使用 ID，其次 Username/Nickname
+    identifier = user_id if user_id else username
+    if not identifier: return False  # 无法追踪，放行
+
+    # 2. 检查是否已在动态黑名单 (包含3天霸榜规则的名单)
+    async with ACTIVITY_LOCK:
+        if identifier in DYNAMIC_BLOCK_LIST:
+            # 🟢 双重保险：即便是黑名单用户，也要点击屏蔽按钮，确保对方被Bot屏蔽
+            await try_click_block_button(message)
+            return True  # 已屏蔽，跳过
+
+    # 3. 语种检查 (仅当有username时)
+    if username:
+        is_foreign, lang = is_foreign_content(username)
+        if is_foreign:
+            logging.info(f"🚫 [过滤器] 发现外语用户 {username} ({lang}) -> 屏蔽+拉黑")
+            await try_click_block_button(message)
+            async with ACTIVITY_LOCK:
+                DYNAMIC_BLOCK_LIST.add(identifier)
+                # 🟢 需求1：外语用户永久拉黑
+                save_permanent_blocklist(DYNAMIC_BLOCK_LIST)
+            return True
+
+    # 4. 频率检查 (需求1：15h > 13次, 28h > 18次)
+    async with ACTIVITY_LOCK:
+        # 清理过期的记录 (保留最近28小时)
+        history = USER_ACTIVITY_LOG[identifier]
+        valid_history = [t for t in history if (current_time - t).total_seconds() < 28 * 3600]
+        USER_ACTIVITY_LOG[identifier] = valid_history
+
+        # 添加当前记录
+        valid_history.append(current_time)
+
+        # 规则A: 15小时 > 13次 (需求1)
+        count_15h = sum(1 for t in valid_history if (current_time - t).total_seconds() < 15 * 3600)
+
+        # 规则B: 28小时 > 18次 (需求1)
+        count_28h = len(valid_history)
+
+        should_block = False
+        reason = ""
+
+        if count_15h > 13:
+            should_block = True
+            reason = f"15小时内{count_15h}次"
+        elif count_28h > 18:
+            should_block = True
+            reason = f"28小时内{count_28h}次"
+
+        if should_block:
+            logging.info(f"🚫 [过滤器] 频率超标: {identifier} ({reason}) -> 屏蔽+永久拉黑")
+            DYNAMIC_BLOCK_LIST.add(identifier)
+            # 🟢 需求1：频率超标永久拉黑
+            save_permanent_blocklist(DYNAMIC_BLOCK_LIST)
+
+    # 执行屏蔽动作 (释放锁后执行，避免阻塞)
+    if should_block:
+        await try_click_block_button(message)
+        return True
+
+    return False
+
+#        💾 数据存取与午夜统计
+def load_daily_stats():
+    """加载每日统计数据"""
+    if os.path.exists(DAILY_STATS_FILE):
+        try:
+            with open(DAILY_STATS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except: return {}
+    return {}
+
+def save_daily_stats(stats):
+    """保存每日统计数据"""
+    try:
+        with open(DAILY_STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(stats, f, indent=2, ensure_ascii=False)
+    except: pass
+
+def load_permanent_blocklist():
+    """加载永久黑名单"""
+    if os.path.exists(PERMANENT_BLOCKLIST_FILE):
+        try:
+            with open(PERMANENT_BLOCKLIST_FILE, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except: return set()
+    return set()
+
+def save_permanent_blocklist(blocklist):
+    """保存永久黑名单"""
+    try:
+        with open(PERMANENT_BLOCKLIST_FILE, "w", encoding="utf-8") as f:
+            json.dump(list(blocklist), f, indent=2, ensure_ascii=False)
+    except: pass
+
+async def run_midnight_analysis_task():
+    """每天凌晨0点执行：过去3个自然日每天发言 ≥ 6 次 → 永久拉黑 (需求1)"""
+    logging.info("午夜审判已启动，等待 00:00 触发...")
+
+    while SYSTEM_RUNNING:
+        now = datetime.now()
+        if now.hour == 0 and now.minute <= 10:  # 每天只触发一次
+            logging.info("开始执行午夜审判（按自然日统计）...")
+
+            stats = load_daily_stats()
+            today_str = now.strftime("%Y-%m-%d")
+
+            # 取昨天、前天、大前天
+            dates_to_check = []
+            for i in range(1, 4):
+                d = (now - timedelta(days=i)).strftime("%Y-%m-%d")
+                dates_to_check.append(d)
+
+            new_blocks = 0
+            threshold_per_day = 6  # 需求1：每天发言 ≥ 6 次就视为老赖
+
+            # 统计过去3天每人每天的次数
+            persistent_spammers = {}
+            for date_str in dates_to_check:
+                if date_str not in stats:
+                    continue
+                for username, count in stats[date_str].items():
+                    if count >= threshold_per_day:
+                        if username not in persistent_spammers:
+                            persistent_spammers[username] = []
+                        persistent_spammers[username].append((date_str, count))
+
+            # 判断是否连续3天都达标
+            for username, records in persistent_spammers.items():
+                if len(records) >= 3:  # 过去3天每天都出现且都 ≥6 次
+                    total = sum(r[1] for r in records)
+                    async with ACTIVITY_LOCK:
+                        if username not in DYNAMIC_BLOCK_LIST:
+                            DYNAMIC_BLOCK_LIST.add(username)
+                            new_blocks += 1
+                            logging.info(f"午夜审判 永久拉黑 {username} | 3天总计 {total} 次 "
+                                         f"({records[0][1]}+{records[1][1]}+{records[2][1]})")
+
+            if new_blocks > 0:
+                save_permanent_blocklist(DYNAMIC_BLOCK_LIST)
+                logging.info(f"午夜审判结束，本轮新增 {new_blocks} 个永久黑名单")
+            else:
+                logging.info("午夜审判结束，无人符合永久拉黑条件")
+
+            # 防止重复触发
+            await asyncio.sleep(3600)
+
+        await asyncio.sleep(60)
+
+async def run_scheduled_filtering_task():
+    """
+    定时任务：使用迭代器强制回溯历史消息，并实时显示拉取进度
+    """
+    global DYNAMIC_BLOCK_LIST
+    saved_blocks = load_permanent_blocklist()
+    async with ACTIVITY_LOCK:
+        DYNAMIC_BLOCK_LIST.update(saved_blocks)
+    logging.info(f"📚 [系统] 已加载 {len(saved_blocks)} 个永久黑名单")
+
+    logging.info("🧹 [过滤任务] 启动中... 正在等待哨兵就位...")
+
+    while SYSTEM_RUNNING:
+        if not MONITOR_EVENT.is_set(): await asyncio.sleep(5); continue
+        if active_watchers: break
+        await asyncio.sleep(2)
+
+    logging.info("🧹 [过滤任务] 哨兵已就绪...")
+
+    while SYSTEM_RUNNING:
+        if not MONITOR_EVENT.is_set(): await asyncio.sleep(10); continue
+
+        try:
+            watcher_client = None; watcher_name = None
+            async with WATCHER_LOCK:
+                if active_watchers:
+                    for w in list(active_watchers):
+                        if w in client_instances and client_instances[w].is_connected():
+                             watcher_name = w; watcher_client = client_instances[w]; break
+
+            if not watcher_client or not WATCHER_GROUP:
+                logging.warning("🧹 [过滤任务] 跳过: 无可用哨兵"); await asyncio.sleep(10); continue
+
+            # 🟢 修改：确保哨兵在群内再执行任务
+            if not await is_in_group(watcher_client, WATCHER_GROUP):
+                logging.warning(f"⚠️ [{watcher_name}] 哨兵不在群内，尝试重新加入...")
+                success = await join_group_if_needed(watcher_client, WATCHER_GROUP, logging.getLogger(watcher_name))
+                if not success:
+                    logging.warning(f"⚠️ [{watcher_name}] 哨兵进群失败，跳过本次任务")
+                    await asyncio.sleep(10)
+                    continue
+
+            name_frequency = defaultdict(int)
+
+            try:
+                logging.info(f"⏳ [哨兵:{watcher_name}] 开始回溯历史消息 (目标: 1000条)...")
+                try: entity = await watcher_client.get_entity(WATCHER_GROUP)
+                except Exception as e: logging.warning(f"⚠️ 获取群失败: {e}"); await asyncio.sleep(10); continue
+
+                # 🟢 改用 iter_messages 迭代器，像翻页一样拉取
+                messages = []
+                total_fetched = 0
+
+                async for msg in watcher_client.iter_messages(entity, limit=1500):
+                    messages.append(msg)
+                    total_fetched += 1
+                    # 🟢 每翻200条记录一次日志，证明在"向上滚动"
+                    if total_fetched % 200 == 0:
+                        logging.info(f"📜 已回溯历史 {total_fetched} 条消息...")
+
+                # 🟢 新增统计变量
+                match_success = 0
+                sample_failures = []
+
+                logging.info(f"📥 拉取完毕，共 {len(messages)} 条，开始深度分析...")
+
+                for msg in messages:
+                    text = msg.message or ""
+                    extracted_name = None
+
+                    if "用户：" not in text:
+                        if len(sample_failures) < 3:
+                            if msg.id and text:
+                                 text_preview = text[:30].replace('\n', ' ')
+                                 sample_failures.append(f"无关键词: {text_preview}...")
+                        continue
+
+                    # 正则匹配
+                    match_full = re.search(r"用户：(.*?)(?:（(@\w+)）|（@|\n|来源|$)", text)
+
+                    if match_full:
+                        match_success += 1
+                        name_part = match_full.group(1).strip()
+                        handle_part = match_full.group(2)
+
+                        if handle_part: extracted_name = handle_part
+                        elif name_part: extracted_name = name_part
+
+                    if extracted_name:
+                        name_frequency[extracted_name] += 1
+
+                        is_foreign, lang_type = is_foreign_content(extracted_name)
+                        if is_foreign:
+                            logging.info(f"🚫 [语种] {extracted_name} ({lang_type}) -> 屏蔽")
+                            await try_click_block_button(msg)
+                            continue
+
+                        if name_frequency[extracted_name] > 5:
+                             await try_click_block_button(msg)
+
+                # 打印报告
+                match_rate = (match_success / total_fetched * 100) if total_fetched > 0 else 0
+                logging.info(f"🧾 [分析报告] 扫描:{total_fetched} | 命中:{match_success} | 覆盖率:{match_rate:.1f}%")
+
+                if sample_failures:
+                    logging.warning(f"⚠️ [未匹配样本] 部分消息无'用户：'前缀:")
+                    for s in sample_failures: logging.warning(f"   -> {s}")
+
+                if name_frequency:
+                    top = sorted(name_frequency.items(), key=lambda x: x[1], reverse=True)[:30]
+                    log_msg = f"📊 [Top 30] (统计样本: {total_fetched}条)\n"
+                    for idx, (name, count) in enumerate(top, 1):
+                        log_msg += f"   {idx}. {name}: {count}次\n"
+                    logging.info(log_msg.strip())
+
+                    today = datetime.now().strftime("%Y-%m-%d")
+                    daily = load_daily_stats()
+                    if today not in daily: daily[today] = {}
+                    for n, c in name_frequency.items():
+                        daily[today][n] = daily[today].get(n, 0) + c
+                    save_daily_stats(daily)
+
+            except Exception as e:
+                logging.error(f"❌ 分析出错: {e}")
+
+        except Exception as outer_e:
+            logging.error(f"❌ 任务异常: {outer_e}")
+
+        await asyncio.sleep(5 * 3600)
+
+#            🛠️ 高级功能与任务处理
+def generate_random_bot_name():
+    adjectives = ["Super", "Fast", "Mega", "Hyper", "Ultra", "Quick", "Smart", "Cool", "Tech", "Cyber"]
+    nouns = ["Helper", "Assist", "Tool", "Service", "Manager", "Bot", "Agent", "System"]
+    suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=4))
+    name = f"{random.choice(adjectives)} {random.choice(nouns)}"
+    username = f"{name.replace(' ', '')}_{suffix}_bot"
+    return name, username
+
+async def task_botfather_register(session_name, client, logger):
+    try:
+        logger.info(f"🤖 [{session_name}] 正在连接 @BotFather 创建机器人...")
+        async with client.conversation("@BotFather", timeout=15) as conv:
+            await conv.send_message("/start")
+            await conv.get_response()
+            await asyncio.sleep(1)
+            await conv.send_message("/newbot")
+            resp = await conv.get_response()
+            if "Alright" not in resp.text:
+                logger.warning(f"⚠️ [{session_name}] BotFather 未就绪: {resp.text[:20]}...")
+                return
+            bot_name, bot_username = generate_random_bot_name()
+            await asyncio.sleep(1)
+            await conv.send_message(bot_name)
+            await conv.get_response()
+            await asyncio.sleep(1)
+            await conv.send_message(bot_username)
+            final_resp = await conv.get_response()
+            if "Done" in final_resp.text:
+                logger.info(f"✅ [{session_name}] 成功创建机器人: @{bot_username}")
+            else:
+                logger.warning(f"⚠️ [{session_name}] 创建失败 (可能重名): {final_resp.text[:30]}")
+            bf_entity = await client.get_input_entity("@BotFather")
+            await client(ToggleDialogPinRequest(peer=bf_entity, pinned=True))
+            logger.info(f"📌 [{session_name}] 已置顶 @BotFather")
+    except Exception as e:
+        logger.error(f"❌ [{session_name}] BotFather 任务异常: {e}")
+
+async def task_wallet_activate(session_name, client, logger):
+    try:
+        logger.info(f"💰 [{session_name}] 正在激活 @wallet...")
+        async with client.conversation("@wallet", timeout=10) as conv:
+            await conv.send_message("/start")
+            await conv.get_response()
+            await client.send_read_acknowledge("@wallet")
+            logger.info(f"✅ [{session_name}] 钱包激活成功")
+            if random.random() < 0.2:
+                w_entity = await client.get_input_entity("@wallet")
+                await client(ToggleDialogPinRequest(peer=w_entity, pinned=True))
+                logger.info(f"📌 [{session_name}] 已置顶 @wallet")
+    except Exception as e:
+        logger.warning(f"⚠️ [{session_name}] 钱包跳过: {e}")
+
+async def task_create_folder(session_name, client, logger):
+    try:
+        # 🟢 [修改点] 检查分组数量限制 (>3 则跳过)
+        all_filters = await client(GetDialogFiltersRequest())
+        if len(all_filters) > 3:
+            logger.info(f"📂 [{session_name}] 分组数量已达上限 (>3)，跳过创建")
+            return
+
+        # 随机分组名
+        folder_name = random.choice(FOLDER_NAMES)
+
+        # 简单逻辑：尝试设置 ID=random(0,2) 的 Filter
+        f_id = random.randint(0, 2)
+
+        my_filter = DialogFilter(
+            id=f_id,
+            title=folder_name,
+            pinned_peers=[],
+            include_peers=[],
+            exclude_peers=[],
+            contacts=False,
+            non_contacts=True,
+            groups=True,
+            broadcasts=True,
+            bots=False,
+            exclude_muted=False,
+            exclude_read=False,
+            exclude_archived=False
+        )
+
+        await client(UpdateDialogFilterRequest(id=f_id, filter=my_filter))
+        logger.info(f"📂 [{session_name}] 创建/更新分组: '{folder_name}' (ID: {f_id})")
+
+    except Exception as e:
+        logger.warning(f"⚠️ [{session_name}] 创建分组失败: {e}")
+
+async def task_set_profile_photo(session_name, client, logger):
+    if not HAS_PILLOW:
+        logger.warning(f"❌ [{session_name}] 头像任务跳过：缺少 Pillow 库。")
+        return
+    temp_file = None
+    try:
+        me = await client.get_me()
+        if me.photo:
+            logger.info(f"📸 [{session_name}] 已有头像，跳过设置。")
+            return
+        emojis = ["😊", "😎", "🚀", "💡", "🌟", "🎉", "🔥", "💯", "🤖", "💻"]
+        selected_emoji = random.choice(emojis)
+        temp_file = f"{session_name}_avatar.png"
+        IMG_SIZE = 300
+        FONT_SIZE = 200
+        try:
+            try:
+                font = ImageFont.truetype("arial.ttf", FONT_SIZE)
+            except IOError:
+                logger.warning(f"⚠️ [{session_name}] 未找到 'arial.ttf'，尝试使用默认字体。")
+                font = ImageFont.load_default()
+            img = Image.new('RGB', (IMG_SIZE, IMG_SIZE), color=(random.randint(200, 255), random.randint(200, 255), 255))
+            d = ImageDraw.Draw(img)
+            try:
+                bbox = d.textbbox((0, 0), selected_emoji, font=font)
+                text_width = bbox[2] - bbox[0]
+                text_height = bbox[3] - bbox[1]
+            except Exception:
+                text_width, text_height = d.textsize(selected_emoji, font=font)
+            x = (IMG_SIZE - text_width) / 2
+            y = (IMG_SIZE - text_height) / 2
+            d.text((x, y), selected_emoji, fill=(0, 0, 0), font=font)
+            img.save(temp_file, "PNG")
+        except Exception as e:
+            logger.error(f"❌ [{session_name}] 图片生成失败: {e}")
+            return
+        file_handle = await client.upload_file(temp_file)
+        await client(UploadProfilePhotoRequest(file=file_handle))
+        logger.info(f"✅ [{session_name}] 成功设置 Emoji 头像: {selected_emoji}")
+
+        # 🟢 顺便更新个 Bio
+        new_bio = random.choice(BIO_TEMPLATES)
+        await client(UpdateProfileRequest(about=new_bio))
+        logger.info(f"📝 [{session_name}] 顺便更新了简介: {new_bio}")
+
+    except Exception as e:
+        logger.error(f"❌ [{session_name}] 设置头像/主页失败: {e}")
+    finally:
+        if temp_file and os.path.exists(temp_file):
+            os.remove(temp_file)
+
+# 🟢 新增：发布 Story (创建相册/动态)
+async def task_send_story(session_name, client, logger):
+    if not HAS_PILLOW:
+        logger.warning(f"❌ [{session_name}] Story任务跳过：缺少 Pillow 库。")
+        return
+    if not SendStoryRequest:
+        logger.warning(f"❌ [{session_name}] Telethon版本不支持 Stories API。")
+        return
+
+    temp_file = f"{session_name}_story.jpg"
+    try:
+        # 生成随机纯色图片作为 Story
+        img = Image.new('RGB', (1080, 1920), color=(random.randint(0, 255), random.randint(0, 255), random.randint(0, 255)))
+        d = ImageDraw.Draw(img)
+        try:
+            d.text((100, 100), datetime.now().strftime("%Y-%m-%d"), fill=(255, 255, 255))
+        except: pass
+        img.save(temp_file, "JPEG")
+
+        file_handle = await client.upload_file(temp_file)
+        media = InputMediaUploadedPhoto(file_handle)
+
+        # 获取自己的 InputPeer（确保正确）
+        try:
+            me = await client.get_me()
+            me_peer = await client.get_input_entity(me.id)
+        except Exception:
+            me_peer = None
+
+        kwargs = {
+            "media": media,
+            "privacy_rules": [InputPrivacyValueAllowAll()],
+            "caption": random.choice(BIO_TEMPLATES)
+        }
+        if me_peer:
+            kwargs["peer"] = me_peer
+
+        await client(SendStoryRequest(**kwargs))
+        logger.info(f"📸 [{session_name}] 成功发布动态 (Story)")
+
+    except Exception as e:
+        logger.warning(f"⚠️ [{session_name}] 发布动态失败: {e}")
+    finally:
+        if os.path.exists(temp_file):
+            try:
+                os.remove(temp_file)
+            except:
+                pass
+
+async def process_warm_up(session_name, client):
+    logger = logging.getLogger(f"WarmUp_{session_name}")
+    update_ui_status(session_name, status="🔥 随机养号...")
+    try:
+        if not client.is_connected(): await client.connect()
+        me = await client.get_me()
+        emojis = ["☀️", "☕", "💪", "✅", "📅", "🚀", "🌙", "💻", "🤖", "👾"]
+        await client.send_message('me', f"Daily Check: {random.choice(emojis)}")
+        logger.info(f"🔥 [{session_name}] 打卡成功")
+        await asyncio.sleep(random.uniform(1, 2))
+        task_pool = [
+            ("SET_AVATAR", 80),
+            ("READ_NEWS", 80),
+            ("REACT", 50),
+            ("WALLET", 30),
+            ("BOT_DEV", 20),
+            ("CREATE_FOLDER", 40),
+            ("POST_STORY", 30)  # 🟢 新增任务
+        ]
+        chosen_tasks = []
+        for task_name, probability in task_pool:
+            if random.randint(1, 100) <= probability:
+                chosen_tasks.append(task_name)
+        if len(chosen_tasks) > 3:
+            chosen_tasks = random.sample(chosen_tasks, 3)
+        logger.info(f"🎲 [{session_name}] 本次随机任务: {chosen_tasks}")
+
+        if "SET_AVATAR" in chosen_tasks:
+            await task_set_profile_photo(session_name, client, logger)
+            await asyncio.sleep(random.uniform(1, 2))
+
+        if "CREATE_FOLDER" in chosen_tasks:
+            await task_create_folder(session_name, client, logger)
+            await asyncio.sleep(random.uniform(1, 2))
+
+        if "POST_STORY" in chosen_tasks:
+            await task_send_story(session_name, client, logger)
+            await asyncio.sleep(random.uniform(1, 2))
+
+        if "BOT_DEV" in chosen_tasks:
+            await task_botfather_register(session_name, client, logger)
+            await asyncio.sleep(random.uniform(3, 5))
+        if "WALLET" in chosen_tasks:
+            await task_wallet_activate(session_name, client, logger)
+            await asyncio.sleep(random.uniform(2, 4))
+        if "READ_NEWS" in chosen_tasks or "REACT" in chosen_tasks:
+            dialogs = await client.get_dialogs(limit=15)
+            valid_dialogs = [d for d in dialogs if d.id != me.id and d.id != 777000]
+            if valid_dialogs:
+                target = random.choice(valid_dialogs)
+                chat_name = target.name or "Unknown"
+                async with client.action(target.id, 'typing'):
+                    await asyncio.sleep(random.uniform(2, 5))
+                if "REACT" in chosen_tasks:
+                    msgs = await client.get_messages(target, limit=3)
+                    if msgs:
+                        try:
+                            await client.send_reaction(random.choice(msgs), random.choice(["👍", "❤️", "🔥"]))
+                            logger.info(f"👍 [{session_name}] 点赞: {chat_name}")
+                        except Exception as e:
+                            logging.debug(f"Ignored exception: {e}")
+                await client.send_read_acknowledge(target)
+                logger.info(f"📖 [{session_name}] 已阅: {chat_name}")
+        update_ui_status(session_name, status="✅ 养号完成")
+    except Exception as e:
+        logging.error(f"❌ [{session_name}] 养号失败: {e}")
+        update_ui_status(session_name, status="⚠️ 养号异常")
+
+async def run_auto_warmup_task():
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and name not in frozen_accounts:
+            tasks.append(asyncio.create_task(process_warm_up(name, client)))
+    if tasks:
+        logging.info(f"🚀 正在对 {len(tasks)} 个账号执行随机养号...")
+        await asyncio.gather(*tasks)
+        logging.info("🏁 批量养号完成")
+        safe_showinfo("完成", "所有账号随机养号流程执行完毕。")
+    else:
+        safe_showinfo("提示", "没有可用的账号")
+
+# === 🟢 修改：优化验证码处理函数 ===
+def solve_captcha_task(url, logger):
+    """优化验证码处理，确保点击'Go back to Spam Bot'按钮"""
+    logger.info(f"🌐 正在打开验证页面: {url}")
+
+    if HAS_DRISSION:
+        page = None
+        try:
+            logger.info("🤖 启动 DrissionPage 浏览器进行自动验证...")
+            co = ChromiumOptions()
+            co.auto_port()
+            co.headless(False)
+            co.set_argument('--no-sandbox')
+            co.set_argument('--disable-gpu')
+
+            page = ChromiumPage(co)
+            page.get(url)
+            logger.info("⏳ 进入验证循环 (最大45秒)...")
+
+            start_time = time.time()
+            success_clicked = False
+            
+            while time.time() - start_time < 45:
+                try:
+                    # 1. 检查是否已经验证成功
+                    if page.ele('text:Go back to Spam Bot', timeout=0.5):
+                        logger.info("✅ 找到 'Go back to Spam Bot' 按钮，正在点击...")
+                        try:
+                            page.ele('text:Go back to Spam Bot').click()
+                            success_clicked = True
+                            break
+                        except Exception as e:
+                            logger.warning(f"⚠️ 点击按钮失败: {e}")
+                            # 尝试通过JavaScript点击
+                            page.run_js("document.querySelector('button.btn-primary').click();")
+                            success_clicked = True
+                            break
+
+                    # 2. 检查是否有成功标志
+                    if page.ele('#success', timeout=0.1):
+                        logger.info("✅ 验证页面检测到成功标志！")
+                        # 尝试查找并点击返回按钮
+                        try:
+                            back_btn = page.ele('text:Go back to Spam Bot', timeout=0.5)
+                            if back_btn:
+                                back_btn.click()
+                                success_clicked = True
+                                break
+                        except:
+                            pass
+                        break
+
+                    # 3. 检查是否失败或过期
+                    if page.ele('#fail', timeout=0.1) or page.ele('#expired', timeout=0.1) or page.ele('text:expired', timeout=0.1):
+                        logger.warning("🔄 验证过期或失败，正在刷新页面...")
+                        page.refresh()
+                        time.sleep(3)
+                        continue
+
+                    # 4. 尝试点击Checkbox
+                    cb = page.ele('css:input[type="checkbox"]', timeout=0.5)
+                    if cb:
+                        logger.info("👆 点击 Checkbox...")
+                        cb.click()
+                        time.sleep(2)
+                        continue
+
+                    # 5. 尝试点击iframe区域
+                    iframe = page.ele('tag:iframe', timeout=0.5)
+                    if iframe:
+                        logger.info("👆 尝试点击 Turnstile iframe 区域...")
+                        page.actions.move_to(iframe).click()
+                        time.sleep(2)
+                        continue
+
+                except Exception as e:
+                    pass
+
+                time.sleep(1)
+
+            if success_clicked:
+                logger.info("✅ 成功点击 'Go back to Spam Bot' 按钮")
+                # 等待页面跳转
+                time.sleep(2)
+                
+                # 检查是否成功返回
+                if "t.me/SpamBot" in page.url or "telegram.org" in page.url:
+                    logger.info("✅ 验证完成，已返回Telegram")
+                    page.quit()
+                    return True
+                else:
+                    logger.warning("⚠️ 可能未正确返回，但验证已完成")
+                    page.quit()
+                    return True
+            else:
+                logger.error("❌ 验证超时 (45秒未完成)")
+                if page:
+                    page.quit()
+                return False
+
+        except Exception as e:
+            logger.error(f"❌ DrissionPage 验证异常: {e}")
+            if page:
+                try:
+                    page.quit()
+                except:
+                    pass
+            return False
+    else:
+        # 没有DrissionPage，使用浏览器打开
+        webbrowser.open(url)
+        msg = """请在打开的网页中完成验证：
+        
+1. 完成验证码验证
+2. 点击 'Go back to Spam Bot' 按钮
+3. 返回Telegram应用
+        
+完成后请点击确定。"""
+        safe_showinfo("真人验证", msg)
+        return True
+
+# ============================================================================
+# 🟢 修改：优化申诉流程，确保点击确认按钮
+# ============================================================================
+async def process_spambot_unban(session_name, client):
+    """解封禁功能优化 (需求3：确保点击确认按钮)"""
+    logger = logging.getLogger(f"Unban_{session_name}")
+    logger.info(f"👉 [{session_name}] 正在启动申诉流程 (分析 Bot 回复)...")
+    update_ui_status(session_name, status="🚑 连接Bot...")
+
+    try:
+        if not client.is_connected(): await client.connect()
+
+        async with client.conversation("@SpamBot", timeout=20) as conv:
+            await conv.send_message("/start")
+            resp = await conv.get_response()
+            text_lower = resp.text.lower()
+
+            if any(k in text_lower for k in ["already submitted", "is being reviewed", "supervisors", "review", "received", "patience", "checking", "submitted a complaint"]):
+                logger.info(f"⏳ [{session_name}] 申诉已在审核中，跳过操作 (Bot回复: {resp.text[:40]}...)")
+                update_ui_status(session_name, status="⏳ 审核中")
+                return
+
+            if any(k in text_lower for k in ["good news", "no limits", "free from restrictions", "свободен"]):
+                logger.info(f"✅ [{session_name}] 检测到账号已恢复正常！")
+                update_ui_status(session_name, status="✅ 正常")
+                dead_accounts.discard(session_name)
+                return
+
+            needs_appeal = False
+            if any(k in text_lower for k in ["blocked", "banned", "violations", "restricted", "limited"]):
+                 if resp.buttons:
+                     needs_appeal = True
+                 else:
+                     date_match = re.search(r"until\s+(\d{1,2}\s+[A-Za-z]+\s+\d{4})", resp.text)
+                     if date_match:
+                         limit_date = date_match.group(1)
+                         update_ui_status(session_name, status=f"⏳ 限至 {limit_date}")
+                         logger.info(f"ℹ️ [{session_name}] 账号受限至 {limit_date}，无申诉入口")
+                         return
+
+            if not needs_appeal:
+                 try:
+                     pass
+                 except:
+                     pass
+
+            if not needs_appeal and "this is a mistake" not in text_lower:
+                if not resp.buttons:
+                    logger.warning(f"⚠️ [{session_name}] 未知状态或无申诉入口，Bot回复: {resp.text[:50]}...")
+                    update_ui_status(session_name, status="❓ 状态未知")
+                    return
+
+            logger.info(f"⚔️ [{session_name}] 判定为封号/受限，开始执行申诉操作...")
+
+            try:
+                await resp.click(text="This is a mistake")
+            except:
+                logger.warning(f"⚠️ [{session_name}] 找不到 'This is a mistake' 按钮")
+                return
+
+            resp_after_click = await conv.get_response()
+            text_after_click = resp_after_click.text.lower()
+
+            if any(k in text_after_click for k in ["already submitted", "is being reviewed", "supervisors", "check it", "patience", "checking"]):
+                logger.info(f"⏳ [{session_name}] (点击后) 检测到申诉已提交，状态更新为审核中")
+                update_ui_status(session_name, status="⏳ 审核中")
+                return
+
+            try:
+                await resp_after_click.click(text="Yes")
+            except:
+                logger.warning(f"⚠️ [{session_name}] 点击'Mistake'后未找到'Yes'按钮，回复: {resp_after_click.text[:40]}...")
+                return
+            await asyncio.sleep(1)
+
+            resp_no = await conv.get_response()
+            try:
+                await resp_no.click(text="No! Never did that!")
+            except:
+                pass
+            await asyncio.sleep(1)
+
+            await conv.send_message(random.choice(APPEAL_REASONS))
+            await asyncio.sleep(2)
+
+            name = get_random_name()
+            await conv.send_message(name)
+            await asyncio.sleep(1.5)
+
+            await conv.send_message(get_random_email(name))
+            await asyncio.sleep(1.5)
+
+            year_str = "2024"
+            try:
+                msgs = await client.get_messages(777000, limit=1, reverse=True)
+                if msgs:
+                    year_str = str(msgs[0].date.year)
+            except: pass
+            await conv.send_message(year_str)
+            await asyncio.sleep(1.5)
+
+            await conv.send_message(random.choice(DISCOVERY_TEXTS))
+            await asyncio.sleep(2)
+
+            await conv.send_message(random.choice(USAGE_TEXTS))
+            await asyncio.sleep(2)
+
+            resp_confirm = await conv.get_response()
+            try:
+                await resp_confirm.click(text="Confirm")
+            except: pass
+            await asyncio.sleep(1)
+
+            resp_verify = await conv.get_response()
+            verify_url = None
+
+            if resp_verify.entities:
+                for entity in resp_verify.entities:
+                    if isinstance(entity, MessageEntityTextUrl):
+                        verify_url = entity.url
+                        break
+
+            if not verify_url and resp_verify.buttons:
+                for row in resp_verify.buttons:
+                    for btn in row:
+                        if btn.url:
+                            verify_url = btn.url
+                            break
+
+            if verify_url:
+                logger.info(f"🌐 验证链接: {verify_url}")
+                success = await asyncio.to_thread(solve_captcha_task, verify_url, logger)
+
+                if success:
+                    logger.info("✅ 验证码验证成功")
+                    
+                    # 等待返回SpamBot
+                    await asyncio.sleep(3)
+                    
+                    try:
+                        # 检查是否有确认消息
+                        final_msg = None
+                        try:
+                            final_msg = await conv.get_response(timeout=10)
+                        except:
+                            pass
+                        
+                        if final_msg:
+                            logger.info(f"🔍 验证后Bot回复: {final_msg.text[:100]}")
+                            
+                            # 检查是否有确认按钮
+                            if final_msg.buttons:
+                                for row in final_msg.buttons:
+                                    for btn in row:
+                                        btn_text = btn.text.lower()
+                                        if "confirm" in btn_text or "ok" in btn_text or "yes" in btn_text:
+                                            logger.info(f"🟢 找到确认按钮: {btn.text}，正在点击...")
+                                            await final_msg.click(text=btn.text)
+                                            await asyncio.sleep(2)
+                                            break
+                            
+                            # 检查是否已成功提交
+                            final_text = final_msg.text.lower()
+                            if "successfully submitted" in final_text or "submitted" in final_text or "thanks" in final_text:
+                                logger.info(f"✅ [{session_name}] 申诉成功提交！")
+                                update_ui_status(session_name, status="✅ 已申诉")
+                                dead_accounts.discard(session_name)
+                                
+                                # 等待并检查状态
+                                await asyncio.sleep(2)
+                                await _check_status(session_name, client)
+                            else:
+                                logger.warning(f"⚠️ [{session_name}] 申诉状态未知: {final_msg.text[:50]}")
+                        else:
+                            logger.info(f"ℹ️ [{session_name}] 未收到最终回复，假设申诉已提交")
+                            update_ui_status(session_name, status="✅ 已申诉")
+                            dead_accounts.discard(session_name)
+                            
+                    except Exception as e:
+                        logger.error(f"❌ 确认流程异常: {e}")
+                        update_ui_status(session_name, status="⚠️ 申诉异常")
+                else:
+                    logger.error(f"❌ [{session_name}] 验证码验证失败")
+                    update_ui_status(session_name, status="❌ 验证失败")
+            else:
+                logger.error(f"❌ [{session_name}] 未找到验证链接")
+                update_ui_status(session_name, status="❌ 无验证链接")
+
+    except Exception as e:
+        logger.error(f"❌ [{session_name}] 申诉流程异常: {repr(e)}")
+        update_ui_status(session_name, status="⚠️ 申诉失败")
+
+async def run_auto_unban_task():
+    targets = [n for n in dead_accounts if n in client_instances]
+    if not targets:
+        safe_showinfo("提示", "当前没有被标记为【❌ 封号】的账号。")
+        return
+
+    logging.info(f"🚑 正在对 {len(targets)} 个封禁账号执行深度申诉 (并发2)...")
+
+    unban_sem = asyncio.Semaphore(2)
+
+    async def worker(name):
+        async with unban_sem:
+            client = client_instances[name]
+            await process_spambot_unban(name, client)
+            await asyncio.sleep(random.uniform(3, 6))
+        
+    tasks = [asyncio.create_task(worker(name)) for name in targets]
+
+    if tasks:
+        await asyncio.gather(*tasks)
+
+    logging.info("🏁 批量申诉完成")
+    safe_showinfo("完成", "所有封禁账号申诉流程执行完毕。")
+
+def on_unban_btn_click():
+    logging.info("🖱️ 指令已接收: 准备执行解封禁申诉...")
+    if main_loop:
+        asyncio.run_coroutine_threadsafe(run_auto_unban_task(), main_loop)
+    else:
+        safe_showerror("错误", "程序尚未完全启动")
+
+async def process_spambot_appeal(session_name, client):
+    logger = logging.getLogger(session_name)
+    try:
+        if not client.is_connected(): await client.connect()
+        async with client.conversation("@SpamBot", timeout=10) as conv:
+            await conv.send_message("/start")
+            resp = await conv.get_response()
+            text = resp.text.lower()
+            if any(k in text for k in ["good news", "no limits", "free from restrictions", "свободен"]):
+                update_ui_status(session_name, status="✅ 正常")
+                if session_name in dead_accounts: dead_accounts.remove(session_name)
+                if session_name in account_restriction_dates: del account_restriction_dates[session_name]
+                return
+
+            date_match = re.search(r"until\s+(\d{1,2}\s+[A-Za-z]+\s+\d{4})", resp.text)
+            if date_match:
+                date_str = date_match.group(1)
+                try:
+                    limit_dt = datetime.strptime(date_str, "%d %b %Y")
+                    limit_dt = limit_dt.replace(hour=23, minute=59, second=59)
+                    account_restriction_dates[session_name] = limit_dt
+                    update_ui_status(session_name, status=f"⚠️ 限至 {date_str}")
+                except:
+                    update_ui_status(session_name, status="⚠️ 临时限制")
+                return
+
+            if "blocked" in text or "banned" in text:
+                dead_accounts.add(session_name)
+                update_ui_status(session_name, status="❌ 封号")
+                logger.error(f"[{session_name}] 判定封号 (SpamBot: {text[:20]}...)")
+            else:
+                update_ui_status(session_name, status="❓ 状态未知")
+
+    except Exception as e:
+        update_ui_status(session_name, status="⚠️ 检测出错")
+
+async def run_auto_unblock_task():
+    tasks = [asyncio.create_task(process_spambot_appeal(n, c)) for n, c in client_instances.items()]
+    if tasks:
+        logging.info(f"🚀 对 {len(tasks)} 个账号检查/申诉..."); await asyncio.gather(*tasks); safe_showinfo("完成", "申诉流程结束。")
+    else: safe_showinfo("提示", "无可用账号")
+
+def on_unblock_btn_click():
+    logging.info("🖱️ 指令已接收: 准备执行解双向检查...")
+    if main_loop: asyncio.run_coroutine_threadsafe(run_auto_unblock_task(), main_loop)
+
+#        🛡️ 聊天记录查看
+async def fetch_dialogs_safe(client):
+    lines = []
+    try:
+        if not client or not client.is_connected():
+            return "❌ 账号未连接"
+        async for dialog in client.iter_dialogs(limit=20):
+            try:
+                messages = await client.get_messages(dialog.entity, limit=2)
+                if dialog.date and hasattr(dialog.date, 'strftime'):
+                    date_str = dialog.date.strftime("%m-%d %H:%M")
+                else:
+                    date_str = "无时间"
+
+                chat_name = dialog.name or "Unknown"
+                lines.append(f"【{chat_name}】[{date_str}]")
+
+                for i, msg in enumerate(messages, 1):
+                    try:
+                        if msg.message:
+                            msg_content = msg.message
+                        elif msg.media:
+                            msg_content = "[媒体/贴纸]"
+                        else:
+                            msg_content = "[空消息]"
+
+                        msg_content = str(msg_content).replace('\n', ' ')[:40]
+                        is_out = getattr(msg, 'out', False)
+                        prefix = "📤 我发: " if is_out else "📥 收到: "
+
+                        if msg.date and hasattr(msg.date, 'strftime'):
+                            msg_time = msg.date.strftime("%H:%M")
+                        else:
+                            msg_time = "??:??"
+
+                        lines.append(f"    {i}. [{msg_time}] {prefix}{msg_content}")
+                    except Exception as msg_e:
+                        lines.append(f"    {i}. 消息读取错误: {str(msg_e)[:30]}")
+                lines.append("")
+            except Exception as e:
+                lines.append(f"[对话读取错误: {str(e)[:30]}]")
+                lines.append("")
+    except Exception as e:
+        return f"读取严重失败: {str(e)}"
+
+    return "\n".join(lines) if lines else "📭 暂无聊天记录"
+
+def open_chat_monitor(session_name):
+    client = client_instances.get(session_name)
+    if not client: return
+    win = tk.Toplevel(ui_root); win.title(f"📺 {session_name} - 聊天记录"); win.geometry("700x600")
+
+    btn_frame = tk.Frame(win)
+    btn_frame.pack(fill="x", padx=10, pady=5)
+
+    def refresh_content():
+        if not win.winfo_exists():
+            return
+        ta.delete("1.0", tk.END)
+        ta.insert(tk.END, "🔄 刷新中...\n")
+
+        def safe_update(result):
+            if win.winfo_exists() and ta.winfo_exists():
+                try:
+                    ta.delete("1.0", tk.END)
+                    ta.insert(tk.END, result)
+                except Exception as e:
+                    logging.debug(f"Ignored exception: {e}")
+
+        threading.Thread(
+            target=lambda: asyncio.run_coroutine_threadsafe(
+                fetch_dialogs_safe(client),
+                main_loop
+            ).add_done_callback(
+                lambda f: win.after(0, lambda: safe_update(f.result()))
+            ),
+            daemon=True
+        ).start()
+
+    tk.Button(btn_frame, text="🔄 刷新", command=refresh_content).pack(side="left")
+    tk.Label(btn_frame, text=f"账号: {session_name}", fg="gray").pack(side="right")
+
+    ta = scrolledtext.ScrolledText(win, width=85, height=35)
+    ta.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+    refresh_content()
+
+def on_tree_double_click(event):
+    item = account_tree.selection()
+    if item: open_chat_monitor(account_tree.item(item[0], "values")[0])
+
+# ============================================================================
+# 🟢 修改：UI配置构建，添加登录标签页
+# ============================================================================
+def on_manual_add(text_widget):
+    content = text_widget.get("1.0", tk.END).strip()
+    if not content: return
+    raw_targets = [l.strip().split("t.me/")[-1].replace("/", "") for l in content.split('\n') if l.strip()]
+    if not raw_targets: return
+
+    targets = []
+    for t in raw_targets:
+        if t.isdigit():
+            targets.append(int(t))
+        else:
+            targets.append(t)
+
+    s_names = list(client_instances.keys())
+    if not s_names: return
+    count = 0
+    for i, t in enumerate(targets):
+        s = s_names[i % len(s_names)]
+        if s in queues:
+            asyncio.run_coroutine_threadsafe(queues[s].put((t, logging.getLogger("Task"), 0)), main_loop); count += 1
+    async def _update_counters():
+        async with MANUAL_COUNTERS_LOCK:
+            MANUAL_COUNTERS["total"] += count
+    if main_loop:
+        asyncio.run_coroutine_threadsafe(_update_counters(), main_loop)
+    update_manual_counter_ui()
+    safe_showinfo("成功", f"添加 {count} 个任务，请点击开始。"); text_widget.delete("1.0", tk.END)
+
+def on_check_btn_click():
+    if main_loop: asyncio.run_coroutine_threadsafe(check_all_accounts_status_task(), main_loop)
+
+def save_config_from_ui(entries):
+    global API_ID, API_HASH, POST_BOT, POST_IDS, KEYWORDS, WATCHER_GROUP, MAX_DAILY_MESSAGES, BOT_COMMAND, BOT_FOLLOWUP_TEXT, OFFLINE_AUTO_REPLY_ENABLED, OFFLINE_REPLY_TEXT, REPEAT_MONITOR_WINDOW, REPEAT_MAX_SEND
+
+    new_conf = {}
+    try:
+        new_conf["api_id"] = int(entries["api_id"].get().strip())
+        new_conf["api_hash"] = entries["api_hash"].get().strip()
+        new_conf["post_bot"] = entries["post_bot"].get().strip()
+
+        pid1 = entries["post_id"].get().strip()
+        pid2 = entries.get("post_id_2", tk.Entry()).get().strip()
+        pids = [pid1]
+        if pid2: pids.append(pid2)
+        new_conf["post_id"] = pids
+
+        new_conf["max_daily_messages"] = int(entries["max_daily_messages"].get().strip())
+        new_conf["watch_group"] = entries["watch_group"].get().strip()
+        try:
+            new_conf["watcher_limit"] = int(entries.get("watcher_limit", tk.Entry()).get().strip() or 2)
+        except ValueError:
+            new_conf["watcher_limit"] = 2
+
+        raw_kw = entries["keywords"].get("1.0", tk.END).strip()
+        kw_list = [k.strip() for k in re.split(r'[,\n]', raw_kw) if k.strip()]
+        new_conf["keywords"] = kw_list
+
+        new_conf["bot_command"] = entries["bot_command"].get().strip()
+        new_conf["bot_followup_text"] = entries["bot_followup_text"].get("1.0", tk.END).strip()
+
+        new_conf["offline_auto_reply_enabled"] = entries.get("offline_auto_reply_enabled", tk.IntVar()).get() == 1
+        new_conf["offline_reply_text"] = entries.get("offline_reply_text", tk.Text()).get("1.0", tk.END).strip()
+
+        # 🟢 需求二：添加重复监控配置
+        try:
+            new_conf["repeat_monitor_window"] = int(entries.get("repeat_monitor_window", tk.Entry()).get().strip() or 24)
+            new_conf["repeat_max_send"] = int(entries.get("repeat_max_send", tk.Entry()).get().strip() or 2)
+        except ValueError:
+            new_conf["repeat_monitor_window"] = 24
+            new_conf["repeat_max_send"] = 2
+
+        new_conf["replied_file"] = "replied_users.json"
+        new_conf["account_status_file"] = "account_status.json"
+        new_conf["account_blocklist_file"] = "account_blocklist.json"
+
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(new_conf, f, indent=2, ensure_ascii=False)
+
+        restart_needed_items = []
+        if API_ID != new_conf["api_id"]: restart_needed_items.append("API ID")
+        if API_HASH != new_conf["api_hash"]: restart_needed_items.append("API Hash")
+        if POST_BOT != new_conf["post_bot"]: restart_needed_items.append("转发Bot")
+        if POST_IDS != new_conf["post_id"]: restart_needed_items.append("卡片消息ID")
+
+        API_ID = new_conf["api_id"]
+        API_HASH = new_conf["api_hash"]
+        POST_BOT = new_conf["post_bot"]
+        POST_IDS = new_conf["post_id"]
+        KEYWORDS = new_conf["keywords"]
+        WATCHER_GROUP = new_conf["watch_group"]
+        MAX_DAILY_MESSAGES = new_conf["max_daily_messages"]
+        BOT_COMMAND = new_conf["bot_command"]
+        BOT_FOLLOWUP_TEXT = new_conf["bot_followup_text"]
+        OFFLINE_AUTO_REPLY_ENABLED = new_conf["offline_auto_reply_enabled"]
+        OFFLINE_REPLY_TEXT = new_conf["offline_reply_text"]
+        
+        # 🟢 需求二：加载重复监控配置
+        REPEAT_MONITOR_WINDOW = new_conf.get("repeat_monitor_window", 24)
+        REPEAT_MAX_SEND = new_conf.get("repeat_max_send", 2)
+
+        if restart_needed_items:
+            message = f"✅ 配置已保存！\n\n以下配置需要重启程序才能生效：\n"
+            for item in restart_needed_items:
+                message += f"  • {item}\n"
+            message += f"\n其他配置已立即生效。"
+            safe_showinfo("配置保存成功", message)
+        else:
+            safe_showinfo("成功", "✅ 所有配置已保存并立即生效！")
+
+    except Exception as e:
+        safe_showerror("保存失败", f"配置格式错误：{e}")
+
+# ============================================================================
+# 🟢 新增：账号登录功能
+# ============================================================================
+async def login_telegram_account(phone_number, code, password, session_name):
+    """登录Telegram账号"""
+    logger = logging.getLogger(f"Login_{session_name}")
+    
+    try:
+        # 1. 获取代理
+        proxies = await proxy_manager.load_proxies()
+        proxy_cfg = await proxy_manager.get_proxy_for_account(session_name)
+        
+        # 2. 获取设备配置
+        device = get_sticky_device_config(session_name)
+        
+        # 3. 创建客户端
+        params = {
+            "session": os.path.join(get_base_dir(), f"{session_name}.session"),
+            "api_id": API_ID,
+            "api_hash": API_HASH,
+            "device_model": device["model"],
+            "system_version": device["system"],
+            "app_version": device["app"],
+            "lang_code": device["lang"],
+            "system_lang_code": device["lang"]
+        }
+        
+        if proxy_cfg:
+            proxy_info_str = f"{proxy_cfg['ip']}:{proxy_cfg['port']}"
+            params["proxy"] = (
+                proxy_cfg.get("type", "socks5"),
+                proxy_cfg.get("ip"),
+                int(proxy_cfg.get("port")),
+                True,
+                proxy_cfg.get("user"),
+                proxy_cfg.get("pass")
+            )
+        else:
+            proxy_info_str = "Direct"
+        
+        client = TelegramClient(**params)
+        
+        # 4. 使用IP并发控制
+        acquired = await ip_concurrency_manager.acquire(proxy_cfg, session_name)
+        if not acquired:
+            logger.error(f"❌ [{session_name}] IP并发许可获取失败")
+            return False
+        
+        try:
+            # 5. 连接并登录
+            await client.connect()
+            
+            if not await client.is_user_authorized():
+                logger.info(f"📱 [{session_name}] 开始登录流程...")
+                
+                # 发送验证码请求
+                await client.send_code_request(phone_number)
+                logger.info(f"📲 [{session_name}] 验证码已发送")
+                
+                # 使用提供的验证码登录
+                try:
+                    await client.sign_in(phone_number, code)
+                    logger.info(f"✅ [{session_name}] 验证码登录成功")
+                except SessionPasswordNeededError:
+                    # 需要两步验证密码
+                    if password:
+                        await client.sign_in(password=password)
+                        logger.info(f"✅ [{session_name}] 两步验证登录成功")
+                    else:
+                        logger.error(f"❌ [{session_name}] 需要两步验证密码但未提供")
+                        return False
+                except PhoneCodeInvalidError:
+                    logger.error(f"❌ [{session_name}] 验证码无效")
+                    return False
+                except PhoneCodeExpiredError:
+                    logger.error(f"❌ [{session_name}] 验证码已过期")
+                    return False
+                except Exception as e:
+                    logger.error(f"❌ [{session_name}] 登录失败: {e}")
+                    return False
+            
+            # 6. 登录成功，保存代理绑定
+            if proxy_cfg:
+                mapping = {}
+                if os.path.exists(PROXY_MAP_FILE):
+                    async with FILE_OPERATION_LOCK:
+                        try:
+                            with open(PROXY_MAP_FILE, 'r', encoding='utf-8') as f:
+                                mapping = json.load(f)
+                        except:
+                            pass
+                
+                mapping[session_name] = proxy_cfg
+                async with FILE_OPERATION_LOCK:
+                    try:
+                        with open(PROXY_MAP_FILE, 'w', encoding='utf-8') as f:
+                            json.dump(mapping, f, indent=2)
+                        logger.info(f"🔒 [{session_name}] 代理已绑定")
+                    except:
+                        pass
+            
+            # 7. 保存登录会话信息
+            save_login_session(session_name, phone_number, device, proxy_cfg)
+            
+            # 8. 添加账号到管理列表
+            client_instances[session_name] = client
+            queues[session_name] = asyncio.Queue()
+            
+            # 9. 启动队列处理器
+            asyncio.create_task(queue_processor(session_name, queues[session_name], logger))
+            
+            # 10. 设置消息处理器
+            @client.on(events.NewMessage(incoming=True))
+            async def private_message_handler(event):
+                await handle_private_message(event, session_name)
+            
+            client.add_event_handler(
+                lambda e: handle_message(client, e, session_name, queues[session_name], logger),
+                events.NewMessage(incoming=True)
+            )
+            
+            # 11. 启动客户端
+            asyncio.create_task(client.run_until_disconnected())
+            
+            # 12. 更新UI状态
+            me = await client.get_me()
+            full_name = f"{me.first_name} {me.last_name or ''}"
+            
+            update_ui_status(
+                session_name, 
+                status="✅ 在线", 
+                nickname=full_name,
+                device_name=device['model'],
+                proxy_info=proxy_info_str
+            )
+            
+            # 13. 检查账号状态
+            await _check_status(session_name, client)
+            
+            # 14. 更新全局统计
+            recalculate_global_stats()
+            update_global_stats_ui()
+            
+            logger.info(f"🎉 [{session_name}] 账号登录成功！")
+            return True
+            
+        finally:
+            await ip_concurrency_manager.release(proxy_cfg, session_name)
+            
+    except Exception as e:
+        logger.error(f"❌ [{session_name}] 登录过程异常: {e}")
+        return False
+
+def save_login_session(session_name, phone_number, device, proxy_cfg):
+    """保存登录会话信息"""
+    try:
+        sessions = {}
+        if os.path.exists(LOGIN_SESSIONS_FILE):
+            try:
+                with open(LOGIN_SESSIONS_FILE, 'r', encoding='utf-8') as f:
+                    sessions = json.load(f)
+            except:
+                pass
+        
+        sessions[session_name] = {
+            "phone": phone_number,
+            "device": device,
+            "proxy": proxy_cfg,
+            "login_time": datetime.now().isoformat()
+        }
+        
+        with open(LOGIN_SESSIONS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(sessions, f, indent=2, ensure_ascii=False)
+            
+    except Exception as e:
+        logging.error(f"保存登录会话失败: {e}")
+
+def create_config_tab(notebook):
+    frame = ttk.Frame(notebook)
+    canvas = tk.Canvas(frame)
+    scrollbar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
+    scrollable_frame = ttk.Frame(canvas)
+
+    scrollable_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+    canvas.configure(yscrollcommand=scrollbar.set)
+
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+
+    entries = {}
+
+    def add_section(title):
+        lbl = tk.Label(scrollable_frame, text=title, font=("Arial", 11, "bold"), fg="#333", bg="#e0e0e0", width=90, anchor="w", padx=10)
+        lbl.pack(fill="x", pady=(15, 5))
+
+    def add_entry(key, label_text, default_val="", remark=""):
+        row = tk.Frame(scrollable_frame)
+        row.pack(fill="x", padx=10, pady=5)
+
+        tk.Label(row, text=label_text, width=22, anchor="e", font=("Arial", 10)).pack(side="left")
+        e = tk.Entry(row, width=50)
+        e.insert(0, str(default_val))
+        e.pack(side="left", padx=5)
+        entries[key] = e
+        if remark:
+            tk.Label(row, text=remark, fg="gray", font=("Arial", 9)).pack(side="left", padx=5)
+
+    def add_text_area(key, label_text, default_val="", height=4, remark=""):
+        row = tk.Frame(scrollable_frame)
+        row.pack(fill="x", padx=10, pady=5)
+        lbl_frame = tk.Frame(row, width=150)
+        lbl_frame.pack(side="left", anchor="n")
+        tk.Label(lbl_frame, text=label_text, width=22, anchor="e", font=("Arial", 10)).pack()
+        if remark:
+            tk.Label(lbl_frame, text=remark, fg="gray", font=("Arial", 9), wraplength=140, justify="right").pack()
+
+        t = tk.Text(row, height=height, width=50)
+        if isinstance(default_val, list): val_str = "\n".join(default_val)
+        else: val_str = str(default_val)
+        t.insert("1.0", val_str)
+        t.pack(side="left", padx=5)
+        entries[key] = t
+
+    add_section("🛠️ 基础设置 (Basic Settings)")
+    add_entry("api_id", "API ID:", config.get("api_id", ""), "不懂勿动用我的")
+    add_entry("api_hash", "API Hash:", config.get("api_hash", ""), "不懂勿动用我的")
+    add_entry("post_bot", "转发Bot:", config.get("post_bot", "@PostBot"), "谷歌搜@PostBot如何制作消息卡片")
+
+    pids = config.get("post_id", [])
+    if not isinstance(pids, list): pids = [pids]
+    pid1 = pids[0] if len(pids) > 0 else ""
+    pid2 = pids[1] if len(pids) > 1 else ""
+
+    add_entry("post_id", "卡片消息 ID 1:", pid1, "谷歌搜@PostBot如何制作消息卡片")
+    add_entry("post_id_2", "卡片消息 ID 2:", pid2, "填一个默认一条，填两个就默认2条")
+    add_entry("max_daily_messages", "单号每日限额:", config.get("max_daily_messages", 40), "20-40")
+
+    add_section("👁️ 监控与私信 (Monitor & DM)")
+    add_entry("watch_group", "监控群组链接:", config.get("watch_group", ""), "t.me/xxx 或 t.me/+xxx")
+    add_entry("watcher_limit", "哨兵数量:", config.get("watcher_limit", 2), "同时进群监听的账号数")
+    add_text_area("keywords", "监控关键词:", config.get("keywords", []), 4, "换行分隔\n支持 #标签")
+    
+    # 🟢 需求二：添加重复监控配置
+    add_section("🔄 重复监控设置 (Repeat Monitor)")
+    add_entry("repeat_monitor_window", "监控时间窗口(小时):", config.get("repeat_monitor_window", 24), "同一用户在多长时间内出现的监控窗口")
+    add_entry("repeat_max_send", "最多发送次数:", config.get("repeat_max_send", 2), "同一用户在监控窗口内最多发送几次卡片")
+
+    add_section("📴 离线自动回复 (Offline Auto-Reply)")
+    row_check = tk.Frame(scrollable_frame)
+    row_check.pack(fill="x", padx=10, pady=5)
+    tk.Label(row_check, text="启用离线自动回复:", width=22, anchor="e", font=("Arial", 10)).pack(side="left")
+    offline_enabled_var = tk.IntVar(value=1 if config.get("offline_auto_reply_enabled", False) else 0)
+    cb = tk.Checkbutton(row_check, variable=offline_enabled_var)
+    cb.pack(side="left", padx=5)
+    entries["offline_auto_reply_enabled"] = offline_enabled_var
+    tk.Label(row_check, text="当收到私聊消息时自动回复", fg="gray", font=("Arial", 9)).pack(side="left", padx=5)
+
+    row_text = tk.Frame(scrollable_frame)
+    row_text.pack(fill="x", padx=10, pady=5)
+    lbl_frame2 = tk.Frame(row_text, width=150)
+    lbl_frame2.pack(side="left", anchor="n")
+    tk.Label(lbl_frame2, text="自动回复内容:", width=22, anchor="e", font=("Arial", 10)).pack()
+    tk.Label(lbl_frame2, text="收到私聊消息时自动回复的内容", fg="gray", font=("Arial", 9), wraplength=140, justify="right").pack()
+    t_offline = tk.Text(row_text, height=3, width=50)
+    t_offline.insert("1.0", config.get("offline_reply_text", "我正在忙，稍后回复您。"))
+    t_offline.pack(side="left", padx=5)
+    entries["offline_reply_text"] = t_offline
+
+    add_section("🤖 Bot 无限私信 (Bot Spam)")
+    add_entry("bot_command", "Bot 激活指令:", config.get("bot_command", "/start"), "默认 /start")
+    add_text_area("bot_followup_text", "Bot 广告文案:", config.get("bot_followup_text", ""), 3, "激活Bot后发送的广告")
+
+    btn_frame = tk.Frame(scrollable_frame, pady=20)
+    btn_frame.pack()
+    tk.Button(btn_frame, text="💾 保存并重载配置", bg="#4CAF50", fg="white", font=("Arial", 11, "bold"),
+              command=lambda: save_config_from_ui(entries)).pack(ipadx=20, ipady=5)
+
+    return frame
+
+# ============================================================================
+# 🟢 修改：创建登录标签页
+# ============================================================================
+def create_login_tab(notebook):
+    """创建账号登录标签页（简化版）"""
+    frame = ttk.Frame(notebook)
+    
+    # 滚动区域
+    canvas = tk.Canvas(frame)
+    scrollbar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
+    scrollable_frame = ttk.Frame(canvas)
+    
+    scrollable_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+    canvas.configure(yscrollcommand=scrollbar.set)
+    
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+    
+    # 标题
+    title_label = tk.Label(scrollable_frame, text="📱 Telegram账号登录", font=("Arial", 14, "bold"), fg="#333")
+    title_label.pack(pady=(15, 10))
+    
+    # 输入区域框架
+    input_frame = tk.LabelFrame(scrollable_frame, text="登录信息", font=("Arial", 12, "bold"))
+    input_frame.pack(fill="x", padx=10, pady=10)
+    
+    # 手机号输入
+    phone_frame = tk.Frame(input_frame)
+    phone_frame.pack(fill="x", padx=10, pady=5)
+    tk.Label(phone_frame, text="手机号 (含国家代码):", width=20, anchor="w").pack(side="left")
+    phone_entry = tk.Entry(phone_frame, width=30)
+    phone_entry.pack(side="left", padx=5)
+    tk.Label(phone_frame, text="如: +861234567890", fg="gray").pack(side="left")
+    
+    # 验证码输入
+    code_frame = tk.Frame(input_frame)
+    code_frame.pack(fill="x", padx=10, pady=5)
+    tk.Label(code_frame, text="验证码:", width=20, anchor="w").pack(side="left")
+    code_entry = tk.Entry(code_frame, width=30)
+    code_entry.pack(side="left", padx=5)
+    
+    # 获取验证码按钮
+    def get_verification_code():
+        # 获取手机号
+        phone = phone_entry.get().strip()
+        if not phone:
+            status_label.config(text="❌ 请输入手机号", fg="red")
+            return
+        
+        # 验证手机号格式
+        if not re.match(r'^\+\d{10,15}$', phone):
+            status_label.config(text="❌ 手机号格式不正确", fg="red")
+            return
+        
+        # 将验证码获取说明复制到剪贴板
+        try:
+            import pyperclip
+            message = """请按以下步骤获取验证码：
+1. 打开Telegram官方应用
+2. 查看验证码消息
+3. 将验证码输入到上方的输入框
+4. 点击'开始登录'按钮"""
+            pyperclip.copy(message)
+            status_label.config(text="📋 验证码获取说明已复制到剪贴板，请查看", fg="blue")
+        except ImportError:
+            status_label.config(text="⚠️ 请手动查看Telegram官方应用获取验证码", fg="orange")
+    
+    get_code_btn = tk.Button(code_frame, text="获取验证码", command=get_verification_code)
+    get_code_btn.pack(side="left", padx=5)
+    
+    # 二级密码输入
+    password_frame = tk.Frame(input_frame)
+    password_frame.pack(fill="x", padx=10, pady=5)
+    tk.Label(password_frame, text="二级密码 (可选):", width=20, anchor="w").pack(side="left")
+    password_entry = tk.Entry(password_frame, width=30, show="*")
+    password_entry.pack(side="left", padx=5)
+    tk.Label(password_frame, text="两步验证密码", fg="gray").pack(side="left")
+    
+    # 状态标签
+    status_label = tk.Label(scrollable_frame, text="", font=("Arial", 10))
+    status_label.pack(pady=5)
+    
+    # 登录按钮
+    def start_login():
+        phone = phone_entry.get().strip()
+        code = code_entry.get().strip()
+        password = password_entry.get().strip()
+        
+        if not phone or not code:
+            status_label.config(text="❌ 请填写手机号和验证码", fg="red")
+            return
+        
+        # 验证手机号格式
+        if not re.match(r'^\+\d{10,15}$', phone):
+            status_label.config(text="❌ 手机号格式不正确", fg="red")
+            return
+        
+        # 生成会话名称
+        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        random_str = ''.join(random.choices(string.ascii_lowercase + string.digits, k=4))
+        session_name = f"account_{timestamp}_{random_str}"
+        
+        status_label.config(text="⏳ 正在登录...", fg="blue")
+        
+        # 异步执行登录
+        async def async_login():
+            success = await login_telegram_account(phone, code, password, session_name)
+            if success:
+                status_label.config(text="✅ 登录成功！", fg="green")
+                # 清空输入框
+                phone_entry.delete(0, tk.END)
+                code_entry.delete(0, tk.END)
+                password_entry.delete(0, tk.END)
+            else:
+                status_label.config(text="❌ 登录失败，请检查信息", fg="red")
+        
+        if main_loop:
+            asyncio.run_coroutine_threadsafe(async_login(), main_loop)
+    
+    login_btn = tk.Button(scrollable_frame, text="🚀 开始登录", bg="#4CAF50", fg="white", 
+                         font=("Arial", 12, "bold"), width=20, command=start_login)
+    login_btn.pack(pady=15)
+    
+    return frame
+
+#        🟢 批量管理功能 (新标签页)
+async def task_batch_bio(bio_text):
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c, b):
+                try:
+                    await c(UpdateProfileRequest(about=b))
+                    logging.info(f"✅ [{n}] 简介修改成功")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 简介修改失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client, bio_text))
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_name(base_name):
+    tasks = []
+    # 使用共享计数器来确保每个号的名字不同
+    counter = 1
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c, base, idx):
+                max_retries = 3
+                for i in range(max_retries):
+                    try:
+                        # 构造名字：Base + 序号
+                        first = f"{base}{idx}"
+                        if i > 0: # 重试时加随机后缀
+                            first += get_random_chinese(1)
+
+                        await c(UpdateProfileRequest(first_name=first, last_name=""))
+                        logging.info(f"✅ [{n}] 姓名修改成功: {first}")
+                        break
+                    except Exception as e:
+                        logging.warning(f"⚠️ [{n}] 姓名修改失败(试{i+1}): {e}")
+                        await asyncio.sleep(1)
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client, base_name, counter))
+            counter += 1
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_username(base_username):
+    tasks = []
+    counter = 1
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c, base, idx):
+                max_retries = 5
+                current_try = 0
+                while current_try < max_retries:
+                    try:
+                        # 构造用户名: base + idx
+                        # 如果是第一次尝试，用纯数字；之后追加随机字母
+                        suffix = str(idx) if current_try == 0 else str(idx) + get_random_suffix(2)
+                        target_u = f"{base}{suffix}"
+
+                        await c(UpdateUsernameRequest(username=target_u))
+                        logging.info(f"✅ [{n}] 用户名修改成功: @{target_u}")
+                        break
+                    except UsernameOccupiedError:
+                        logging.warning(f"⚠️ [{n}] 用户名 @{target_u} 被占用，重试...")
+                        current_try += 1
+                    except Exception as e:
+                        logging.error(f"❌ [{n}] 用户名修改失败: {e}")
+                        break
+                    await asyncio.sleep(1)
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client, base_username, counter))
+            counter += 1
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_privacy(phone_privacy_key):
+    # phone_privacy_key: 0=Everybody, 1=MyContacts, 2=Nobody
+    rules = [InputPrivacyValueAllowAll(), InputPrivacyValueAllowContacts(), InputPrivacyValueDisallowAll()]
+    rule = rules[phone_privacy_key]
+    rule_name = ["所有人", "联系人", "没有人"][phone_privacy_key]
+
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c, r, r_name):
+                try:
+                    await c(SetPrivacyRequest(key=InputPrivacyKeyPhoneNumber(), rules=[r]))
+                    logging.info(f"✅ [{n}] 手机号隐私已设为: {r_name}")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 隐私设置失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client, rule, rule_name))
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_privacy_forward(privacy_key):
+    # 0=Everybody, 1=MyContacts, 2=Nobody
+    rules = [InputPrivacyValueAllowAll(), InputPrivacyValueAllowContacts(), InputPrivacyValueDisallowAll()]
+    rule = rules[privacy_key]
+    rule_name = ["所有人", "联系人", "没有人"][privacy_key]
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c, r, r_name):
+                try:
+                    await c(SetPrivacyRequest(key=InputPrivacyKeyForwards(), rules=[r]))
+                    logging.info(f"✅ [{n}] 消息转发隐私已设为: {r_name}")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 消息转发设置失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client, rule, rule_name))
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_privacy_call(privacy_key):
+    # 0=Everybody, 1=MyContacts, 2=Nobody
+    rules = [InputPrivacyValueAllowAll(), InputPrivacyValueAllowContacts(), InputPrivacyValueDisallowAll()]
+    rule = rules[privacy_key]
+    rule_name = ["所有人", "联系人", "没有人"][privacy_key]
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c, r, r_name):
+                try:
+                    await c(SetPrivacyRequest(key=InputPrivacyKeyPhoneCall(), rules=[r]))
+                    logging.info(f"✅ [{n}] 通话设置已设为: {r_name}")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 通话设置失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client, rule, rule_name))
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_top_peers(enable):
+    # enable: True/False
+    action = "开启" if enable else "重置"
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c, en):
+                try:
+                    if en:
+                        await c(ToggleTopPeersRequest(enabled=True))
+                    else:
+                        if ResetTopPeersRequest:
+                            await c(ResetTopPeersRequest())
+                        else:
+                            # fallback if ResetTopPeersRequest is unavailable
+                            try:
+                                await c(ToggleTopPeersRequest(enabled=False))
+                            except Exception:
+                                pass
+                    logging.info(f"✅ [{n}] 推荐常用联系人: {action}")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 推荐联系人设置失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client, enable))
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_ttl(months):
+    # months: 1, 6 or 12
+    days = 30 * months
+    ttl_rule = AccountDaysTTL(days)
+
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c, t):
+                try:
+                    await c(SetAccountTTLRequest(ttl=t))
+                    logging.info(f"✅ [{n}] 自毁时间已设为: {t.days}天")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 自毁设置失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client, ttl_rule))
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_terminate():
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c):
+                try:
+                    # 获取所有会话
+                    auths = await c(GetAuthorizationsRequest())
+                    count = 0
+                    for a in auths.authorizations:
+                        if not a.current:
+                            # 剔除其他会话
+                            await c(ResetAuthorizationRequest(hash=a.hash))
+                            count += 1
+                    logging.info(f"✅ [{n}] 已清理 {count} 个其他会话")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 会话清理失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client))
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_leave_groups():
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c):
+                try:
+                    count = 0
+                    async for dialog in c.iter_dialogs():
+                        if dialog.is_group:
+                            await c.delete_dialog(dialog.id)
+                            count += 1
+                    logging.info(f"✅ [{n}] 已退出 {count} 个群组")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 退群失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client))
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_leave_channels():
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c):
+                try:
+                    count = 0
+                    async for dialog in c.iter_dialogs():
+                        if dialog.is_channel and not dialog.is_group:
+                            await c.delete_dialog(dialog.id)
+                            count += 1
+                    logging.info(f"✅ [{n}] 已退出 {count} 个频道")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 退频道失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client))
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_clear_all_msgs():
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c):
+                try:
+                    count = 0
+                    async for dialog in c.iter_dialogs():
+                        # 只清空对话内容，不退群
+                        await c(DeleteHistoryRequest(peer=dialog.input_entity, max_id=0, just_clear=True, revoke=True))
+                        count += 1
+                    logging.info(f"✅ [{n}] 已清空 {count} 个对话的历史消息")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 清空消息失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client))
+    if tasks: await asyncio.gather(*tasks)
+
+async def task_batch_2fa(new_pwd, old_pwd, hint):
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c, np, op, h):
+                try:
+                    await c.edit_2fa(
+                        current_password=op if op else None,
+                        new_password=np if np else None,
+                        hint=h
+                    )
+                    action = "设置" if not op else "修改"
+                    logging.info(f"✅ [{n}] 2FA密码{action}成功")
+                except PasswordHashInvalidError:
+                    logging.error(f"❌ [{n}] 旧密码错误，无法修改2FA")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 2FA操作失败: {e}")
+                await asyncio.sleep(random.uniform(0.2, 1.3))
+            tasks.append(_worker(name, client, new_pwd, old_pwd, hint))
+    if tasks: await asyncio.gather(*tasks)
+
+# 需求四：批量添加群组/频道功能
+async def task_batch_join_group(group_link):
+    """批量加入群组/频道"""
+    if not group_link:
+        safe_showerror("错误", "请输入群组/频道链接")
+        return
+    
+    logging.info(f"🚀 正在批量加入群组/频道: {group_link}")
+    
+    tasks = []
+    for name, client in client_instances.items():
+        if name not in dead_accounts and client.is_connected():
+            async def _worker(n, c, link):
+                try:
+                    success = await join_group_if_needed(c, link, logging.getLogger(n))
+                    if success:
+                        logging.info(f"✅ [{n}] 加入群组/频道成功")
+                    else:
+                        logging.warning(f"⚠️ [{n}] 加入群组/频道失败")
+                except Exception as e:
+                    logging.error(f"❌ [{n}] 加入群组/频道异常: {e}")
+                await asyncio.sleep(random.uniform(1, 3))
+            
+            tasks.append(_worker(name, client, group_link))
+    
+    if tasks:
+        await asyncio.gather(*tasks)
+        safe_showinfo("完成", f"批量加入群组/频道任务完成")
+    else:
+        safe_showwarning("提示", "没有可用的在线账号")
+
+def create_batch_tab(notebook):
+    frame = ttk.Frame(notebook)
+
+    # 滚动区域
+    canvas = tk.Canvas(frame)
+    scrollbar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
+    scrollable_frame = ttk.Frame(canvas)
+
+    scrollable_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+    canvas.configure(yscrollcommand=scrollbar.set)
+
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+
+    # 0. 需求四：批量加入群组/频道
+    lf_join = tk.LabelFrame(scrollable_frame, text="➕ 批量加入群组/频道", font=("Arial", 10, "bold"), pady=5, padx=5)
+    lf_join.pack(fill="x", padx=10, pady=5)
+
+    f_join = tk.Frame(lf_join)
+    f_join.pack(fill="x", pady=5)
+    tk.Label(f_join, text="群组/频道链接:").pack(side="left")
+    ent_group_link = tk.Entry(f_join, width=40)
+    ent_group_link.pack(side="left", padx=5)
+    tk.Label(f_join, text="(t.me/xxx 或 t.me/+xxx)", fg="gray").pack(side="left")
+
+    def run_join_group():
+        link = ent_group_link.get().strip()
+        if not link:
+            safe_showerror("错误", "请输入群组/频道链接")
+            return
+        if main_loop:
+            asyncio.run_coroutine_threadsafe(task_batch_join_group(link), main_loop)
+
+    tk.Button(lf_join, text="一键加入", bg="#4CAF50", fg="white", command=run_join_group).pack(pady=5)
+
+    # 1. 批量改简介
+    lf_bio = tk.LabelFrame(scrollable_frame, text="📝 批量修改简介 (Bio)", font=("Arial", 10, "bold"), pady=5, padx=5)
+    lf_bio.pack(fill="x", padx=10, pady=5)
+
+    tk.Label(lf_bio, text="新简介内容:").pack(anchor="w")
+    txt_bio = tk.Text(lf_bio, height=3, width=60)
+    txt_bio.pack(fill="x", pady=2)
+
+    def run_bio():
+        content = txt_bio.get("1.0", tk.END).strip()
+        if not content: return safe_showerror("错误", "简介内容不能为空")
+        if main_loop: asyncio.run_coroutine_threadsafe(task_batch_bio(content), main_loop)
+
+    tk.Button(lf_bio, text="执行修改", bg="#2196F3", fg="white", command=run_bio).pack(anchor="e", pady=2)
+
+    # 2. 批量改姓名
+    lf_name = tk.LabelFrame(scrollable_frame, text="👤 批量修改姓名", font=("Arial", 10, "bold"), pady=5, padx=5)
+    lf_name.pack(fill="x", padx=10, pady=5)
+
+    f_name_row = tk.Frame(lf_name)
+    f_name_row.pack(fill="x")
+    tk.Label(f_name_row, text="基础姓名:").pack(side="left")
+    ent_name_base = tk.Entry(f_name_row, width=20)
+    ent_name_base.pack(side="left", padx=5)
+    tk.Label(f_name_row, text="(逻辑: 基础名+序号, 如: 张三1, 张三2... 失败则追加汉字)", fg="gray", font=("Arial", 8)).pack(side="left")
+
+    def run_name():
+        base = ent_name_base.get().strip()
+        if not base: return safe_showerror("错误", "基础姓名不能为空")
+        if main_loop: asyncio.run_coroutine_threadsafe(task_batch_name(base), main_loop)
+
+    tk.Button(lf_name, text="执行修改", bg="#2196F3", fg="white", command=run_name).pack(anchor="e", pady=2)
+
+    # 3. 批量改用户名
+    lf_user = tk.LabelFrame(scrollable_frame, text="🆔 批量修改用户名 (Username)", font=("Arial", 10, "bold"), pady=5, padx=5)
+    lf_user.pack(fill="x", padx=10, pady=5)
+
+    f_user_row = tk.Frame(lf_user)
+    f_user_row.pack(fill="x")
+    tk.Label(f_user_row, text="基础Handle:").pack(side="left")
+    ent_user_base = tk.Entry(f_user_row, width=20)
+    ent_user_base.pack(side="left", padx=5)
+    tk.Label(f_user_row, text="(逻辑: base+序号. 自动跳过占用)", fg="gray", font=("Arial", 8)).pack(side="left")
+
+    def run_username():
+        base = ent_user_base.get().strip()
+        if not base: return safe_showerror("错误", "基础Handle不能为空")
+        if main_loop: asyncio.run_coroutine_threadsafe(task_batch_username(base), main_loop)
+
+    tk.Button(lf_user, text="执行修改", bg="#2196F3", fg="white", command=run_username).pack(anchor="e", pady=2)
+
+    # 4. 批量隐私与销毁
+    lf_priv = tk.LabelFrame(scrollable_frame, text="🔒 隐私与安全设置", font=("Arial", 10, "bold"), pady=5, padx=5)
+    lf_priv.pack(fill="x", padx=10, pady=5)
+
+    # 手机号隐私
+    f_p1 = tk.Frame(lf_priv); f_p1.pack(fill="x", pady=2)
+    tk.Label(f_p1, text="手机号谁可见:", width=15).pack(side="left", anchor="e")
+    combo_phone = ttk.Combobox(f_p1, values=["所有人", "我的联系人", "没有人"], state="readonly", width=15)
+    combo_phone.current(2)
+    combo_phone.pack(side="left", padx=5)
+    def run_privacy():
+        if main_loop: asyncio.run_coroutine_threadsafe(task_batch_privacy(combo_phone.current()), main_loop)
+    tk.Button(f_p1, text="应用", command=run_privacy).pack(side="left", padx=5)
+
+    # 消息转发隐私
+    f_p_fwd = tk.Frame(lf_priv); f_p_fwd.pack(fill="x", pady=2)
+    tk.Label(f_p_fwd, text="消息转发来源:", width=15).pack(side="left", anchor="e")
+    combo_fwd = ttk.Combobox(f_p_fwd, values=["所有人", "我的联系人", "没有人"], state="readonly", width=15)
+    combo_fwd.current(0)
+    combo_fwd.pack(side="left", padx=5)
+    def run_privacy_fwd():
+        if main_loop: asyncio.run_coroutine_threadsafe(task_batch_privacy_forward(combo_fwd.current()), main_loop)
+    tk.Button(f_p_fwd, text="应用", command=run_privacy_fwd).pack(side="left", padx=5)
+
+    # 通话隐私
+    f_p_call = tk.Frame(lf_priv); f_p_call.pack(fill="x", pady=2)
+    tk.Label(f_p_call, text="通话设置:", width=15).pack(side="left", anchor="e")
+    combo_call = ttk.Combobox(f_p_call, values=["所有人", "我的联系人", "没有人"], state="readonly", width=15)
+    combo_call.current(2)
+    combo_call.pack(side="left", padx=5)
+    def run_privacy_call():
+        if main_loop: asyncio.run_coroutine_threadsafe(task_batch_privacy_call(combo_call.current()), main_loop)
+    tk.Button(f_p_call, text="应用", command=run_privacy_call).pack(side="left", padx=5)
+
+    # 推荐联系人 Top Peers
+    f_p_top = tk.Frame(lf_priv); f_p_top.pack(fill="x", pady=2)
+    tk.Label(f_p_top, text="推荐常用联系人:", width=15).pack(side="left", anchor="e")
+    def run_top_enable():
+        if main_loop: asyncio.run_coroutine_threadsafe(task_batch_top_peers(True), main_loop)
+    def run_top_reset():
+        if main_loop: asyncio.run_coroutine_threadsafe(task_batch_top_peers(False), main_loop)
+    tk.Button(f_p_top, text="开启", command=run_top_enable).pack(side="left", padx=5)
+    tk.Button(f_p_top, text="重置/关闭", command=run_top_reset).pack(side="left", padx=5)
+
+    # 自动注销 TTL
+    f_p2 = tk.Frame(lf_priv); f_p2.pack(fill="x", pady=5)
+    tk.Label(f_p2, text="自动注销时间:", width=15).pack(side="left", anchor="e")
+    combo_ttl = ttk.Combobox(f_p2, values=["1 个月", "6 个月", "12 个月"], state="readonly", width=15)
+    combo_ttl.current(0)
+    combo_ttl.pack(side="left", padx=5)
+    def run_ttl():
+        idx = combo_ttl.current()
+        m = 1 if idx == 0 else (6 if idx == 1 else 12)
+        if main_loop: asyncio.run_coroutine_threadsafe(task_batch_ttl(m), main_loop)
+    tk.Button(f_p2, text="应用设置", command=run_ttl).pack(side="left", padx=5)
+
+    # 终止会话
+    f_p3 = tk.Frame(lf_priv); f_p3.pack(fill="x", pady=5)
+    tk.Label(f_p3, text="会话管理:", width=15).pack(side="left", anchor="e")
+    def run_term():
+        if messagebox.askyesno("警告", "确定要踢出所有其他设备吗？"):
+            if main_loop: asyncio.run_coroutine_threadsafe(task_batch_terminate(), main_loop)
+    tk.Button(f_p3, text="🔪 终止其他会话", bg="#F44336", fg="white", command=run_term).pack(side="left", padx=5)
+
+    # 5. 一键清理
+    lf_clean = tk.LabelFrame(scrollable_frame, text="🧹 一键清理 (慎用)", font=("Arial", 10, "bold"), pady=5, padx=5, fg="red")
+    lf_clean.pack(fill="x", padx=10, pady=5)
+
+    def run_leave_groups():
+        if messagebox.askyesno("确认", "确定退出所有群组吗？(不退频道)"):
+            if main_loop: asyncio.run_coroutine_threadsafe(task_batch_leave_groups(), main_loop)
+
+    def run_leave_channels():
+        if messagebox.askyesno("确认", "确定退出所有频道吗？(不退群组)"):
+            if main_loop: asyncio.run_coroutine_threadsafe(task_batch_leave_channels(), main_loop)
+
+    def run_clear_history():
+        if messagebox.askyesno("高风险确认", "确定清空所有对话历史消息吗？\n此操作不可逆！"):
+            if main_loop: asyncio.run_coroutine_threadsafe(task_batch_clear_all_msgs(), main_loop)
+
+    tk.Button(lf_clean, text="退所有群组", command=run_leave_groups).pack(side="left", padx=10)
+    tk.Button(lf_clean, text="退所有频道", command=run_leave_channels).pack(side="left", padx=10)
+    tk.Button(lf_clean, text="清空所有消息", bg="#FF5722", fg="white", command=run_clear_history).pack(side="left", padx=10)
+
+    # 6. 两步验证
+    lf_2fa = tk.LabelFrame(scrollable_frame, text="🔑 两步验证 (2FA)", font=("Arial", 10, "bold"), pady=5, padx=5)
+    lf_2fa.pack(fill="x", padx=10, pady=5)
+
+    f_2fa_1 = tk.Frame(lf_2fa); f_2fa_1.pack(fill="x", pady=2)
+    tk.Label(f_2fa_1, text="当前密码:", width=10).pack(side="left", anchor="e")
+    ent_old_pwd = tk.Entry(f_2fa_1, width=20)
+    ent_old_pwd.pack(side="left", padx=5)
+    tk.Label(f_2fa_1, text="(若首次设置请留空)", fg="gray").pack(side="left")
+
+    f_2fa_2 = tk.Frame(lf_2fa); f_2fa_2.pack(fill="x", pady=2)
+    tk.Label(f_2fa_2, text="新密码:", width=10).pack(side="left", anchor="e")
+    ent_new_pwd = tk.Entry(f_2fa_2, width=20)
+    ent_new_pwd.pack(side="left", padx=5)
+
+    f_2fa_3 = tk.Frame(lf_2fa); f_2fa_3.pack(fill="x", pady=2)
+    tk.Label(f_2fa_3, text="提示词:", width=10).pack(side="left", anchor="e")
+    ent_hint = tk.Entry(f_2fa_3, width=20)
+    ent_hint.pack(side="left", padx=5)
+
+    def run_2fa():
+        np = ent_new_pwd.get().strip()
+        op = ent_old_pwd.get().strip()
+        h = ent_hint.get().strip()
+        if not np and not op: return safe_showerror("错误", "请填写密码")
+        if main_loop: asyncio.run_coroutine_threadsafe(task_batch_2fa(np, op, h), main_loop)
+
+    tk.Button(lf_2fa, text="设置/修改 2FA", bg="#FF9800", fg="white", command=run_2fa).pack(anchor="e", pady=5)
+
+    return frame
+
+def start_gui(loop):
+    global ui_root, log_widget, account_tree, lbl_status, manual_status_label, main_loop
+    main_loop = loop
+    ui_root = tk.Tk()
+    ui_root.title("小强私信pro max（用过都说好，妈妈再也不用担心我私信发不出去啦！） v3.1.5pro max增强版")
+    ui_root.geometry("1000x750")
+
+    def on_closing():
+        if messagebox.askokcancel("退出", "确定要退出吗？这将停止所有任务。"):
+            global SYSTEM_RUNNING
+            SYSTEM_RUNNING = False
+            if main_loop:
+                main_loop.call_soon_threadsafe(SEND_EVENT.set)
+                main_loop.call_soon_threadsafe(MONITOR_EVENT.set)
+
+            async def shutdown():
+                logging.info("🛑 正在清理资源，请稍候...")
+                tasks = []
+                for client in client_instances.values():
+                    if client.is_connected():
+                        tasks.append(client.disconnect())
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                loop.stop()
+                ui_root.destroy()
+
+            asyncio.run_coroutine_threadsafe(shutdown(), loop)
+
+    ui_root.protocol("WM_DELETE_WINDOW", on_closing)
+
+    top = tk.Frame(ui_root, pady=10, bg="#f5f5f5"); top.pack(fill="x")
+    lbl_status = tk.Label(top, text="状态: 等待启动", font=("Arial", 12, "bold"), bg="#f5f5f5", fg="red")
+    lbl_status.pack(side="left", padx=15)
+
+    bf = tk.Frame(top, bg="#f5f5f5"); bf.pack(side="right", padx=10)
+    tk.Button(bf, text="🔓 解封禁", bg="#F44336", fg="white", font=("Arial", 9, "bold"), command=on_unban_btn_click).pack(side="left", padx=2)
+    tk.Button(bf, text="🛠️ 解双向", bg="#9C27B0", fg="white", font=("Arial", 9, "bold"), command=on_unblock_btn_click).pack(side="left", padx=2)
+    tk.Button(bf, text="🔥 一键养号", bg="#FF5722", fg="white", font=("Arial", 9, "bold"), command=on_warmup_btn_click).pack(side="left", padx=2)
+
+    main_pane = ttk.PanedWindow(ui_root, orient=tk.VERTICAL)
+    main_pane.pack(fill="both", expand=True, padx=10, pady=5)
+
+    nb = ttk.Notebook(main_pane)
+    main_pane.add(nb, weight=1)
+
+    # 修改标签页顺序
+    t_config = create_config_tab(nb)
+    nb.add(t_config, text="⚙️ 参数配置")
+    
+    # 🟢 新增：账号登录标签页
+    t_login = create_login_tab(nb)
+    nb.add(t_login, text="📱 账号登录")
+
+    t1 = ttk.Frame(nb); nb.add(t1, text="👥 群组监控 -> 私信")
+    ctrl_frame1 = tk.Frame(t1, pady=5); ctrl_frame1.pack(fill="x")
+    tk.Button(ctrl_frame1, text="▶️ 开启监听", bg="green", fg="white", command=lambda: toggle_monitor(True)).pack(side="left", padx=5)
+    tk.Button(ctrl_frame1, text="⏸️ 暂停监听", bg="orange", fg="white", command=lambda: toggle_monitor(False)).pack(side="left", padx=5)
+
+    tree_container = tk.Frame(t1)
+    tree_container.pack(fill="both", expand=True)
+    v_scroll = ttk.Scrollbar(tree_container, orient="vertical")
+
+    cols = ("账号", "昵称", "设备", "代理IP", "状态", "数据统计", "操作")
+    account_tree = ttk.Treeview(tree_container, columns=cols, show="headings", yscrollcommand=v_scroll.set)
+    v_scroll.config(command=account_tree.yview)
+    v_scroll.pack(side="right", fill="y")
+    account_tree.pack(side="left", fill="both", expand=True)
+
+    account_tree.heading("账号", text="账号(0)"); account_tree.column("账号", width=140, minwidth=120, anchor="center")
+    account_tree.heading("昵称", text="昵称"); account_tree.column("昵称", width=120, minwidth=80, anchor="center")
+    account_tree.heading("设备", text="设备"); account_tree.column("设备", width=140, minwidth=100, anchor="center")
+    account_tree.heading("代理IP", text="代理(0)"); account_tree.column("代理IP", width=140, minwidth=100, anchor="center")
+    account_tree.heading("状态", text="在线0/封号0/受限0"); account_tree.column("状态", width=180, minwidth=150, anchor="center")
+    account_tree.heading("数据统计", text="数据统计(私信:0 | Bot:0)"); account_tree.column("数据统计", width=200, minwidth=180, anchor="center")
+    account_tree.heading("操作", text="操作"); account_tree.column("操作", width=80, minwidth=70, anchor="center")
+    account_tree.bind("<Double-1>", on_tree_double_click)
+    account_tree.bind("<Button-1>", on_tree_click)
+
+    t2 = ttk.Frame(nb); nb.add(t2, text="📤 主动私信与Bot无限私信")
+    ctrl_frame2 = tk.Frame(t2, pady=5); ctrl_frame2.pack(fill="x")
+    tk.Button(ctrl_frame2, text="▶️ 开始发送", bg="green", fg="white", command=lambda: toggle_sender(True)).pack(side="left", padx=5)
+    tk.Button(ctrl_frame2, text="⏸️ 暂停发送", bg="orange", fg="white", command=lambda: toggle_sender(False)).pack(side="left", padx=5)
+
+    manual_status_label = tk.Label(t2, text="等待任务...", bg="#e3f2fd", font=("Arial", 12)); manual_status_label.pack(fill="x", pady=5)
+    mt = scrolledtext.ScrolledText(t2, height=10); mt.pack(fill="x", padx=5)
+    tk.Button(t2, text="📥 导入任务", bg="#2196F3", fg="white", command=lambda: on_manual_add(mt)).pack(pady=5)
+    tk.Label(t2, text="提示: 设备与代理IP均会自动记忆。点击【养号】可随机激活钱包或创建机器人。", fg="gray").pack()
+
+    # 🟢 新增 Tab 5: 批量管理
+    t_batch = create_batch_tab(nb)
+    nb.add(t_batch, text="🛠️ 批量管理")
+
+    log_widget = scrolledtext.ScrolledText(main_pane, state='disabled')
+    main_pane.add(log_widget, weight=1)
+
+    # 全局日志配置 (FileHandler)
+    file_handler = logging.FileHandler('system.log', mode='a', encoding='utf-8')
+    file_handler.setFormatter(logging.Formatter('%(asctime)s - %(message)s'))
+    logging.getLogger().addHandler(file_handler)
+
+    handler = TextHandler(log_widget)
+    handler.setFormatter(logging.Formatter('%(asctime)s - %(message)s'))
+    logging.getLogger().addHandler(handler)
+    logging.getLogger().setLevel(logging.INFO)
+
+    conn_filter = ConnectionErrorFilter()
+    handler.addFilter(conn_filter)
+    file_handler.addFilter(conn_filter)
+
+    logging.getLogger('asyncio').addFilter(conn_filter)
+    logging.getLogger('telethon').setLevel(logging.WARNING)
+    logging.getLogger('telethon').addFilter(TypeNotFoundFilter())
+    logging.getLogger('telethon').addFilter(conn_filter)
+
+    threading.Thread(target=lambda: loop.run_until_complete(main()), daemon=True).start()
+    ui_root.mainloop()
+
+def load_config():
+    if getattr(sys, 'frozen', False): d = os.path.dirname(sys.argv[0])
+    else: d = os.path.dirname(os.path.abspath(__file__))
+
+    config_path = os.path.join(d, 'config.json')
+    if not os.path.exists(config_path):
+        default_config = {
+            "api_id": 123456, "api_hash": "xx",
+            "post_bot": "@PostBot", "post_id": "xx",
+            "keywords": ["你好"], "watch_group": "",
+            "max_daily_messages": 40, "replied_file": "replied.json",
+            "bot_command": "/start",
+            "offline_auto_reply_enabled": False,
+            "offline_reply_text": "我正在忙，稍后回复您。",
+            "watcher_limit": 2,
+            "repeat_monitor_window": 24,  # 🟢 需求二：默认24小时
+            "repeat_max_send": 2          # 🟢 需求二：默认2次
+        }
+        with open(config_path, 'w', encoding='utf-8') as f:
+            json.dump(default_config, f, indent=2)
+
+    with open(config_path, 'r', encoding='utf-8') as f: return json.load(f)
+
+config = load_config()
+API_ID = config['api_id']; API_HASH = config['api_hash']
+POST_BOT = config['post_bot'];
+
+pids = config['post_id']
+if not isinstance(pids, list): pids = [pids]
+POST_IDS = pids
+
+KEYWORDS = config['keywords']; WATCHER_GROUP = config['watch_group']
+MAX_DAILY_MESSAGES = config['max_daily_messages']; REPLIED_FILE = config['replied_file']
+BOT_COMMAND = config.get('bot_command', '/start'); BOT_FOLLOWUP_TEXT = config.get('bot_followup_text', '')
+OFFLINE_AUTO_REPLY_ENABLED = config.get('offline_auto_reply_enabled', False)
+OFFLINE_REPLY_TEXT = config.get('offline_reply_text', '我正在忙，稍后回复您。')
+
+# 🟢 需求二：加载重复监控配置
+REPEAT_MONITOR_WINDOW = config.get('repeat_monitor_window', 24)  # 小时
+REPEAT_MAX_SEND = config.get('repeat_max_send', 2)  # 最多发送次数
+
+client_instances = {}; replied_users = []; lock = asyncio.Lock()
+
+# ============================================================================
+# 🟢 修改：create_client函数，优化连接逻辑
+# ============================================================================
+async def create_client(session_file, current_dir, session_name):
+    logger = logging.getLogger(session_name)
+    max_retries = 3  # 总共3次重试
+    attempt = 0
+    
+    while attempt < max_retries:
+        attempt += 1
+        
+        # 使用代理管理器获取代理
+        proxies = await proxy_manager.load_proxies()
+        proxy_cfg = None
+        is_sticky = False
+        
+        if not proxies:
+            logger.info(f"ℹ️ [{session_name}] 代理列表为空，使用直连模式 (试{attempt}/{max_retries})")
+        else:
+            # 1. 尝试使用绑定代理
+            bound_proxy = get_bound_proxy(session_name, proxies)
+            if bound_proxy:
+                proxy_cfg = bound_proxy
+                is_sticky = True
+                logger.debug(f"🔗 [{session_name}] 使用绑定代理 (粘性): {get_proxy_key(proxy_cfg)}")
+            
+            # 2. 智能选择代理
+            if not proxy_cfg:
+                proxy_cfg = await proxy_manager.get_proxy_for_account(session_name, retry_count=attempt-1)
+        
+        device = get_sticky_device_config(session_name)
+        params = {
+            "session": os.path.join(current_dir, session_file),
+            "api_id": API_ID, "api_hash": API_HASH,
+            "device_model": device["model"], "system_version": device["system"],
+            "app_version": device["app"], "lang_code": device["lang"], "system_lang_code": device["lang"]
+        }
+        
+        proxy_info_str = "Direct"
+        if proxy_cfg:
+            proxy_info_str = f"{proxy_cfg['ip']}:{proxy_cfg['port']}"
+            params["proxy"] = (
+                proxy_cfg.get("type", "socks5"),
+                proxy_cfg.get("ip"),
+                int(proxy_cfg.get("port")),
+                True,
+                proxy_cfg.get("user"),
+                proxy_cfg.get("pass")
+            )
+        
+        update_ui_status(session_name, status=f"🔗 连接中 (试{attempt}/{max_retries})...", proxy_info=proxy_info_str)
+        client = TelegramClient(**params)
+        
+        is_connected = False
+        last_error = None
+        
+        # 使用IP并发控制
+        acquired = await ip_concurrency_manager.acquire(proxy_cfg, session_name)
+        if not acquired:
+            logger.warning(f"⚠️ [{session_name}] IP并发许可获取超时，尝试下一个代理")
+            await asyncio.sleep(1)
+            continue
+        
+        try:
+            # 连接尝试
+            for sub_try in range(2):  # 每个代理尝试2次
+                try:
+                    await asyncio.wait_for(client.connect(), timeout=20)
+                    await asyncio.wait_for(client.get_me(), timeout=10)
+                    is_connected = True
+                    break
+                except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+                    last_error = e
+                    if sub_try == 0:
+                        delay = random.uniform(1, 2)
+                        logger.warning(f"⚠️ [{session_name}] 代理连接失败，{delay:.1f}秒后重试... (1/2)")
+                        try:
+                            await client.disconnect()
+                        except:
+                            pass
+                        await asyncio.sleep(delay)
+                        continue
+                    else:
+                        logger.warning(f"❌ [{session_name}] 代理重试2次均失败: {str(e)[:50]}")
+                except Exception as e:
+                    last_error = e
+                    break
+        finally:
+            await ip_concurrency_manager.release(proxy_cfg, session_name)
+        
+        if is_connected:
+            # 连接成功
+            logger.info(f"✅ [{session_name}] 连接成功")
+            
+            # 绑定代理（如果不是粘性绑定）
+            if not is_sticky and proxy_cfg:
+                mapping = {}
+                if os.path.exists(PROXY_MAP_FILE):
+                    async with FILE_OPERATION_LOCK:
+                        try:
+                            with open(PROXY_MAP_FILE, 'r', encoding='utf-8') as f:
+                                mapping = json.load(f)
+                        except:
+                            pass
+                
+                mapping[session_name] = proxy_cfg
+                async with FILE_OPERATION_LOCK:
+                    try:
+                        with open(PROXY_MAP_FILE, 'w', encoding='utf-8') as f:
+                            json.dump(mapping, f, indent=2)
+                        logger.info(f"🔒 [{session_name}] 连接成功，代理已绑定")
+                    except:
+                        pass
+            
+            return client
+        else:
+            # 连接失败
+            await client.disconnect()
+            
+            # 延迟后重试
+            delay = random.uniform(2, 4)
+            logger.info(f"⏳ [{session_name}] 第{attempt}次连接失败，{delay:.1f}秒后重试...")
+            await asyncio.sleep(delay)
+    
+    # 所有重试失败，尝试兜底直连
+    logger.warning(f"⚠️ [{session_name}] 所有重试({max_retries}次)均失败，尝试兜底直连...")
+    update_ui_status(session_name, status="🚑 兜底直连...")
+    
+    try:
+        device = get_sticky_device_config(session_name)
+        params = {
+            "session": os.path.join(current_dir, session_file),
+            "api_id": API_ID, "api_hash": API_HASH,
+            "device_model": device["model"], "system_version": device["system"],
+            "app_version": device["app"], "lang_code": device["lang"], "system_lang_code": device["lang"]
+        }
+        client = TelegramClient(**params)
+        
+        # 使用IP并发控制（直连模式）
+        acquired = await ip_concurrency_manager.acquire(None, session_name)
+        if not acquired:
+            logger.warning(f"⚠️ [{session_name}] 直连模式IP并发许可获取超时")
+            return None
+            
+        try:
+            await asyncio.wait_for(client.connect(), timeout=20)
+            await asyncio.wait_for(client.get_me(), timeout=10)
+            logger.info(f"✅ [{session_name}] 兜底直连成功！")
+            return client
+        finally:
+            await ip_concurrency_manager.release(None, session_name)
+    except Exception as e:
+        logger.error(f"❌ [{session_name}] 兜底直连也失败了: {e}")
+        return None
+
+def load_replied():
+    global replied_users
+    try:
+        replied_users = list(json.load(open(REPLIED_FILE, "r", encoding="utf-8")))
+    except: replied_users = []
+
+def save_replied():
+    global replied_users
+    try:
+        if len(replied_users) > 10000:
+            logging.info(f"🧹 缓存清理触发：当前 {len(replied_users)} 条 -> 保留最新 2000 条")
+            replied_users = replied_users[-2000:]
+
+        json.dump(replied_users, open(REPLIED_FILE, "w", encoding="utf-8"))
+    except Exception as e:
+        logging.debug(f"Ignored exception: {e}")
+
+def load_account_status(name):
+    path = f"account_status_{name}.json"
+    if os.path.exists(path): s = json.load(open(path, encoding="utf-8"))
+    else: s = {}
+    if "messages_sent_human" not in s: s.update({"messages_sent_human": 0, "messages_sent_bot": 0, "last_reset_time": datetime.now().isoformat()})
+    return s
+
+def save_account_status(s, name):
+    json.dump(s, open(f"account_status_{name}.json", "w", encoding="utf-8"), indent=2)
+
+def save_global_stats(stats):
+    """保存全局统计到文件"""
+    try:
+        # 读取现有统计数据
+        existing_stats = {}
+        if os.path.exists(GLOBAL_STATS_FILE):
+            try:
+                with open(GLOBAL_STATS_FILE, "r", encoding="utf-8") as f:
+                    existing_stats = json.load(f)
+            except:
+                pass
+        
+        # 合并数据，保持当日统计
+        today = datetime.now().strftime("%Y-%m-%d")
+        if "daily_stats" not in existing_stats:
+            existing_stats["daily_stats"] = {}
+        
+        # 更新今日统计
+        existing_stats["daily_stats"][today] = {
+            "sent_human": stats.get("sent_human", 0),
+            "sent_bot": stats.get("sent_bot", 0),
+            "total_sent_today": stats.get("total_sent_today", 0),
+            "total_accounts": stats.get("total_accounts", 0),
+            "online": stats.get("online", 0),
+            "banned": stats.get("banned", 0),
+            "limited": stats.get("limited", 0),
+            "invalid": stats.get("invalid", 0)
+        }
+        
+        # 保留最近30天的统计数据
+        if len(existing_stats["daily_stats"]) > 30:
+            # 按日期排序，保留最新的30天
+            sorted_dates = sorted(existing_stats["daily_stats"].keys())
+            for old_date in sorted_dates[:-30]:
+                del existing_stats["daily_stats"][old_date]
+        
+        # 保存更新后的统计
+        with open(GLOBAL_STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(existing_stats, f, indent=2, ensure_ascii=False)
+            
+    except Exception as e:
+        logging.debug(f"Failed to save global stats: {e}")
+
+def load_global_stats():
+    """启动时加载全局统计"""
+    if os.path.exists(GLOBAL_STATS_FILE):
+        try:
+            with open(GLOBAL_STATS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                
+            # 获取今日统计
+            today = datetime.now().strftime("%Y-%m-%d")
+            if "daily_stats" in data and today in data["daily_stats"]:
+                today_stats = data["daily_stats"][today]
+                with GLOBAL_STATS_LOCK:
+                    # 更新全局统计，但保持实时性
+                    for key in ["sent_human", "sent_bot", "total_sent_today", 
+                               "total_accounts", "online", "banned", "limited", "invalid"]:
+                        if key in today_stats:
+                            GLOBAL_STATS[key] = today_stats[key]
+                            
+            logging.info(f"📊 加载历史统计: 今日已发送 {GLOBAL_STATS.get('sent_human', 0)} 条私信")
+        except Exception as e:
+            logging.error(f"Failed to load global stats: {e}")
+
+def freeze_account(name, reason, logger):
+    frozen_accounts[name] = datetime.now() + timedelta(hours=24)
+    time_str = frozen_accounts[name].strftime("%H:%M:%S")
+    update_ui_status(name, status=f"❄️ 冻结至 {time_str}")
+    logger.warning(f"❄️ [{name}] 冻结: {reason}")
+
+# ============================================================================
+# 🟢 修改：离线自动回复函数
+# ============================================================================
+async def handle_private_message(event, session_name):
+    if not OFFLINE_AUTO_REPLY_ENABLED: return
+    
+    if not event.is_private: return
+    if event.message.out: return
+    
+    try:
+        sender = await event.get_sender()
+        if not sender or (hasattr(sender, 'bot') and sender.bot) or sender.id == 777000:
+            return
+    except Exception as e:
+        return
+    
+    logger = logging.getLogger(session_name)
+    
+    # 🟢 新增：检查回复次数限制 (最大2次)
+    try:
+        # 获取对话标识符
+        chat_id = event.chat_id
+        
+        # 初始化计数器
+        if session_name not in PRIVATE_REPLY_COUNTER:
+            PRIVATE_REPLY_COUNTER[session_name] = {}
+        
+        # 获取当前对话的回复次数
+        current_count = PRIVATE_REPLY_COUNTER[session_name].get(chat_id, 0)
+        
+        # 检查是否超过2次限制
+        if current_count >= 2:
+            # 🟢 超过限制，静默忽略（只标记已读，不回复）
+            await event.message.mark_read()
+            return
+        
+        # 执行回复
+        logger.info(f"📩 [{session_name}] 收到私聊消息，正在自动回复 ({current_count+1}/2)...")
+        await event.reply(OFFLINE_REPLY_TEXT)
+        logger.info(f"✅ [{session_name}] 已发送自动回复")
+        
+        # 🟢 更新回复计数器
+        PRIVATE_REPLY_COUNTER[session_name][chat_id] = current_count + 1
+        
+        await event.message.mark_read()
+        
+    except Exception as e:
+        err_str = str(e).lower()
+        if "frozen" in err_str or "method that is not available" in err_str:
+            return
+        logger.warning(f"⚠️ [{session_name}] 自动回复处理失败: {e}")
+
+async def _check_status(name, client):
+    logger = logging.getLogger(name)
+    if name in dead_accounts: return
+    try:
+        async with client.conversation("@SpamBot", timeout=8) as conv:
+            await conv.send_message("/start")
+            resp = await conv.get_response()
+            text = resp.text.lower()
+            raw_text = resp.text
+
+            # 🟢 调试日志：输出Bot的完整回复，方便排查问题
+            logger.info(f"🔎 [体检] SpamBot回复: {raw_text[:60]}...")
+
+            if any(k in text for k in ["good news", "no limits", "free from restrictions", "свободен"]):
+                update_ui_status(name, status="✅ 正常")
+                if name in dead_accounts: dead_accounts.remove(name)
+                if name in account_restriction_dates: del account_restriction_dates[name]
+                if name in frozen_accounts: del frozen_accounts[name]
+                update_global_stats_ui()
+                return
+
+            if any(keyword in text for keyword in ["blocked for violations", "account was blocked", "permanently banned", "user deactivated", "account banned"]):
+                dead_accounts.add(name)
+                update_ui_status(name, status="❌ 封号")
+                logger.warning(f"[{name}] 判定封号")
+                update_global_stats_ui()
+                return
+
+            if any(keyword in text for keyword in ["frozen", "freeze", "заморожен"]):
+                reason = "冻结"
+                freeze_account(name, reason, logger)
+                update_global_stats_ui()
+                return
+
+            if any(keyword in text for keyword in ["limit", "restrict", "temporarily", "spam", "ограничен", "until"]):
+                date_match = re.search(r"until\s+(\d{1,2}\s+[A-Za-z]+\s+\d{4})", raw_text, re.IGNORECASE)
+                if date_match:
+                    date_str = date_match.group(1)
+                    try:
+                        limit_dt = datetime.strptime(date_str, "%d %b %Y").replace(hour=23, minute=59)
+                        account_restriction_dates[name] = limit_dt
+                        update_ui_status(name, status=f"⏳ 限至 {date_str}")
+                        update_global_stats_ui()
+                    except:
+                        pass
+                else:
+                    limit_dt = datetime.now() + timedelta(hours=24)
+                    account_restriction_dates[name] = limit_dt
+                    time_str = limit_dt.strftime("%d日%H时")
+                    update_ui_status(name, status=f"⏳ 受限至 {time_str}")
+                    logger.warning(f"[{name}] 检测到限制但无具体时间，默认限制 24小时")
+                    update_global_stats_ui()
+                return
+
+            update_ui_status(name, status="❓ 状态未知")
+
+    except Exception as e:
+        pass
+
+async def check_all_accounts_status_task():
+    logging.info("🩺 开始检查所有账号状态...")
+    tasks = []
+    for name, client in client_instances.items():
+        tasks.append(asyncio.create_task(_check_status(name, client)))
+    if tasks: await asyncio.gather(*tasks)
+    logging.info(f"✅ 状态检查完成。正常账号: {GLOBAL_STATS['online']}, 封号: {GLOBAL_STATS['banned']}, 受限: {GLOBAL_STATS['limited']}")
+
+@smart_retry(max_retries=2, base_delay=2.0)
+async def send_postbot(client, target, name, logger):
+    global replied_users, concurrency_sem, account_states, REPEAT_MONITOR_CACHE
+    
+    if not SYSTEM_RUNNING: return False
+
+    # 🟢 双重检查：确保进入此函数时账号是健康的
+    if name in dead_accounts:
+        logger.info(f"🛑 [{name}] 账号被封禁，跳过任务")
+        return False
+    if name in frozen_accounts:
+        logger.info(f"🛑 [{name}] 账号冻结中，跳过任务")
+        return False
+    if name in account_restriction_dates:
+        logger.info(f"🛑 [{name}] 账号受限中，跳过任务")
+        return False
+
+    # 🟢 职能隔离：哨兵绝对不能发送私信
+    if name in active_watchers:
+        logger.debug(f"🛑 [{name}] 是哨兵，拒绝发送任务")
+        return False
+
+    st = load_account_status(name)
+    if datetime.now().date() > datetime.fromisoformat(st["last_reset_time"]).date():
+        st["messages_sent_human"] = 0; st["messages_sent_bot"] = 0; st["last_reset_time"] = datetime.now().isoformat()
+
+    human_limit = st["messages_sent_human"] >= MAX_DAILY_MESSAGES
+
+    # 🟢 兼容性处理：提取用于去重的 ID 字符串
+    def serialize_task_target(t):
+        try:
+            if isinstance(t, dict):
+                # 对于字典类型，提取用户标识符
+                if t.get("type") == "username":
+                    return f"username:{t.get('value')}"
+                elif t.get("type") == "id_member_lookup":
+                    return f"user_id:{t.get('user_id')}"
+                elif t.get("type") == "link_trace":
+                    return f"link:{t.get('username')}:{t.get('msg_id')}"
+                else:
+                    return json.dumps(t, sort_keys=True, ensure_ascii=False)
+            return str(t)
+        except Exception:
+            return repr(t)
+
+    dedup_key = serialize_task_target(target)
+
+    # 🟢 需求二：重复监控检查
+    current_time = time.time()
+    user_identifier = None
+    
+    # 提取用户标识符
+    if isinstance(target, dict):
+        if target.get("type") == "username":
+            user_identifier = target.get("value")
+        elif target.get("type") == "id_member_lookup":
+            user_identifier = str(target.get("user_id"))
+        elif target.get("type") == "link_trace":
+            user_identifier = target.get("username")
+    else:
+        user_identifier = str(target)
+    
+    if user_identifier:
+        # 检查重复监控缓存
+        if user_identifier in REPEAT_MONITOR_CACHE:
+            cache_data = REPEAT_MONITOR_CACHE[user_identifier]
+            send_count = cache_data.get("count", 0)
+            first_seen = cache_data.get("first_seen", current_time)
+            
+            # 检查是否在监控时间窗口内
+            time_diff_hours = (current_time - first_seen) / 3600
+            
+            if time_diff_hours < REPEAT_MONITOR_WINDOW:
+                # 在监控窗口内，检查发送次数
+                if send_count >= REPEAT_MAX_SEND:
+                    logger.info(f"🔄 [{name}] 用户 {user_identifier} 在 {REPEAT_MONITOR_WINDOW}小时内已发送 {send_count} 次，跳过")
+                    return TASK_DROP
+                else:
+                    # 更新发送次数
+                    REPEAT_MONITOR_CACHE[user_identifier]["count"] = send_count + 1
+            else:
+                # 超出监控窗口，重置计数
+                REPEAT_MONITOR_CACHE[user_identifier] = {
+                    "count": 1,
+                    "first_seen": current_time
+                }
+        else:
+            # 新用户，添加到缓存
+            REPEAT_MONITOR_CACHE[user_identifier] = {
+                "count": 1,
+                "first_seen": current_time
+            }
+    
+    # 🟢 清理过期缓存 (24小时)
+    cache_keys_to_remove = []
+    for key, data in REPEAT_MONITOR_CACHE.items():
+        if current_time - data.get("first_seen", 0) > REPEAT_MONITOR_WINDOW * 3600:
+            cache_keys_to_remove.append(key)
+    
+    for key in cache_keys_to_remove:
+        del REPEAT_MONITOR_CACHE[key]
+
+    async with lock:
+        if dedup_key in replied_users: 
+            # 🟢 需求二：检查是否达到最大发送次数
+            if user_identifier and user_identifier in REPEAT_MONITOR_CACHE:
+                if REPEAT_MONITOR_CACHE[user_identifier]["count"] >= REPEAT_MAX_SEND:
+                    logger.info(f"🔄 [{name}] 用户 {user_identifier} 已达到最大发送次数 {REPEAT_MAX_SEND}，跳过")
+                    return TASK_DROP
+            return True
+
+    try:
+        update_ui_status(name, status="📤 处理中...")
+        async with concurrency_sem:
+            try:
+                entity = await resolve_entity_smart(client, target, logger)
+                # 🟢 防崩溃检查：如果实体为 None，直接跳过，不要抛出异常
+                if not entity:
+                    logger.warning(f"⚠️ [{name}] 解析结果为空 (隐私设置或对象无效)，跳过")
+                    return TASK_DROP
+            except:
+                logger.warning(f"⚠️ [{name}] 找不到 {target}")
+                await asyncio.sleep(1)
+                return False
+
+            if human_limit:
+                logger.info(f"🛑 [{name}] 今日发送限额已满")
+                update_ui_status(name, status="⏸️ 限额已满")
+                return False
+
+            # 🟢 [修改点 2] 增加操作间隔，防止连续请求触发 Too Many Requests
+            await asyncio.sleep(random.uniform(2, 4))
+
+            success = False
+            async with send_task_sem:
+                try:
+                    for pid in POST_IDS:
+                        if not pid: continue
+                        res = await client(GetInlineBotResultsRequest(bot=POST_BOT, peer=entity, query=pid, offset=""))
+                        if res.results:
+                            await client(SendInlineBotResultRequest(peer=entity, query_id=res.query_id, id=res.results[0].id))
+                            logger.info(f"✅ [{name}] 发送卡片[{pid}] -> 发送成功.")
+                            if len(POST_IDS) > 1: await asyncio.sleep(random.uniform(0.8, 1.5))
+                            success = True
+                except FloodWaitError as e:
+                    # 🟢 失败立即体检
+                    logger.warning(f"🌊 [{name}] 触发FloodWait，立即体检...")
+                    await _check_status(name, client)
+
+                    wait_time = e.seconds + 5
+                    frozen_accounts[name] = datetime.now() + timedelta(seconds=wait_time)
+                    time_str = frozen_accounts[name].strftime("%H:%M:%S")
+                    update_ui_status(name, status=f"❄️ 冻结至 {time_str}")
+                    return TASK_RETRY
+
+                except Exception as e:
+                    err_str = str(e)
+                    if "invalid Peer" in err_str or "PEER_ID_INVALID" in err_str:
+                        logger.warning(f"⚠️ [{name}] 发送失败: 目标对象无效 (ID错误或未缓存)，不重试")
+                        return TASK_DROP
+
+                    if "Too many requests" in err_str:
+                        # 🟢 失败立即体检
+                        logger.warning(f"🌊 [{name}] 触发Too many requests，立即体检...")
+                        await _check_status(name, client)
+
+                        frozen_accounts[name] = datetime.now() + timedelta(minutes=5)
+                        time_str = frozen_accounts[name].strftime("%H:%M:%S")
+                        update_ui_status(name, status=f"❄️ 冻结至 {time_str}")
+                        return TASK_RETRY
+
+                    logger.error(f"发送失败: {e}")
+                    if "Timeout" not in err_str and "Connection" not in err_str:
+                        logger.info(f"🩺 [{name}] 发送异常，立即进行状态体检...")
+                        await _check_status(name, client)
+                    return TASK_RETRY
+
+            if success:
+                async with lock:
+                    replied_users.append(dedup_key) # List Append
+                    save_replied() # Trigger smart save
+
+                st["messages_sent_human"] += 1
+                save_account_status(st, name)
+
+                # 🟢 修复：实时更新全局统计 (内存累加)
+                with GLOBAL_STATS_LOCK:
+                    GLOBAL_STATS["sent_human"] += 1
+                    GLOBAL_STATS["total_sent_today"] += 1
+                update_global_stats_ui() # 显式刷新UI
+
+                current_human = account_states.get(name, {}).get("sent_human", 0)
+                update_ui_status(name, status="✅ 在线", sent_human=current_human + 1)
+                return TASK_SUCCESS
+            return TASK_RETRY
+    except FloodWaitError as e:
+        # 🟢 失败立即体检
+        logger.warning(f"🌊 [{name}] 触发外层FloodWait，立即体检...")
+        await _check_status(name, client)
+
+        wait_time = e.seconds + 5
+        frozen_accounts[name] = datetime.now() + timedelta(seconds=wait_time)
+        time_str = frozen_accounts[name].strftime("%H:%M:%S")
+        update_ui_status(name, status=f"❄️ 冻结至 {time_str}")
+    except Exception as e:
+        logger.error(f"❌ 任务外层异常: {e}")
+        await _check_status(name, client)
+    return TASK_RETRY
+
+def get_capable_accounts():
+    """获取当前可用的账号列表（基于真实每日计数）"""
+    now = datetime.now()
+    capable = []
+    
+    for name in list(client_instances.keys()):
+        # 职能隔离：选发送号时排除哨兵
+        if name in active_watchers: 
+            continue
+        
+        if name in dead_accounts: 
+            continue
+        
+        # 排除冻结账号
+        if name in frozen_accounts:
+            if now < frozen_accounts[name]: 
+                continue
+            else:
+                del frozen_accounts[name]
+                update_ui_status(name, status="✅ 在线")
+        
+        # 排除受限账号
+        if name in account_restriction_dates:
+            limit_time = account_restriction_dates[name]
+            if now < limit_time: 
+                continue
+            else:
+                del account_restriction_dates[name]
+                update_ui_status(name, status="✅ 在线")
+        
+        # 🟢 基于真实文件统计计算每日限额
+        st = load_account_status(name)
+        
+        # 检查是否需要重置（跨日）
+        last_reset = datetime.fromisoformat(st.get("last_reset_time", datetime.now().isoformat()))
+        if last_reset.date() < now.date():
+            # 自动重置今日计数
+            st["messages_sent_human"] = 0
+            st["messages_sent_bot"] = 0
+            st["last_reset_time"] = now.isoformat()
+            save_account_status(st, name)
+            update_ui_status(name, sent_human=0, sent_bot=0)
+        
+        # 检查是否达到每日限额
+        if st["messages_sent_human"] >= MAX_DAILY_MESSAGES:
+            update_ui_status(name, status="⏸️ 限额已满")
+            continue
+        
+        capable.append(name)
+    
+    return capable
+
+async def reassign_task(target, hop_count=0, exclude_name=None):
+    if hop_count >= 2:
+        logging.warning(f"☠️ 任务 {target} 毒性过高 (已失败 {hop_count} 次)，丢弃")
+        return
+
+    global RR_INDEX
+    async with RR_LOCK:
+        # 🟢 强制重新获取一次能力列表，确保不把任务给病号
+        capable = get_capable_accounts()
+        if exclude_name and exclude_name in capable:
+            capable.remove(exclude_name)
+
+        # 🟢 循环检查：如果 capable 为空，尝试稍微等待或放弃
+        retry_find = 0
+        while not capable and retry_find < 3:
+             await asyncio.sleep(1)
+             capable = get_capable_accounts()
+             if exclude_name and exclude_name in capable: capable.remove(exclude_name)
+             retry_find += 1
+
+        if not capable:
+            global LAST_BUSY_LOG_TIME
+            if time.time() - LAST_BUSY_LOG_TIME > 60:
+                logging.warning(f"⚠️ 任务 {target} 重新分配失败: 所有账号均不可用(满额/冻结)")
+                LAST_BUSY_LOG_TIME = time.time()
+            return
+
+        target_name = capable[RR_INDEX % len(capable)]
+        RR_INDEX += 1
+
+    target_queue = queues[target_name]
+    target_logger = logging.getLogger(target_name)
+
+    new_hop = hop_count + 1
+    # 🟢 修改点：简化日志显示，不显示跳板次数
+    logging.info(f"🔀 任务转移: {target} -> [{target_name}]")
+    await target_queue.put((target, target_logger, new_hop))
+
+async def handle_message(client, event, capturer_name, queue, logger):
+    global RR_INDEX
+
+    if not SYSTEM_RUNNING or not MONITOR_EVENT.is_set(): return
+
+    # 🟢 职能隔离：非哨兵不处理群消息 (双重保险)
+    if capturer_name not in active_watchers: return
+
+    try:
+        msg_unique_id = f"{event.chat_id}_{event.id}"
+        if msg_unique_id in message_dedup_cache: return
+        message_dedup_cache.append(msg_unique_id)
+
+        msg = event.message
+        text = msg.message or ""
+
+        # 关键词检查
+        if not any(k in text for k in KEYWORDS): return
+
+        # 🟢 频率与语种过滤 (这里仍需先尝试提取用户ID或Username)
+        # 解析文本中的 "用户：xxx（@username）" 以便用于过滤
+        detected_username = None
+        user_match = re.search(r"用户：.*?（(@\w+)）", text)
+        if user_match:
+            detected_username = user_match.group(1).lstrip("@")
+
+        if detected_username:
+            # 执行过滤逻辑
+            should_block = await check_and_block_user(client, msg, username=detected_username)
+            if should_block:
+                logger.info(f"🛑 [过滤器] 已拦截并尝试屏蔽: {detected_username}")
+                return
+
+        target_data = None
+        trigger_type = ""
+
+        # 🟢 优先提取逻辑
+        if not target_data:
+            user_match_specific = re.search(r"用户：.*?（(@\w+)）", text)
+            if user_match_specific:
+                username = user_match_specific.group(1).lstrip("@")
+                target_data = {"type": "username", "value": username}
+                trigger_type = "精准提取(@)"
+
+        if not target_data:
+            found_uid = None
+            if msg.entities:
+                for ent in msg.entities:
+                    if isinstance(ent, MessageEntityMentionName):
+                        found_uid = ent.user_id
+                        break
+
+            found_group = None
+            if msg.entities:
+                for ent in msg.entities:
+                    if isinstance(ent, (MessageEntityTextUrl, MessageEntityUrl)):
+                        url = getattr(ent, 'url', None)
+                        if not url and isinstance(ent, MessageEntityUrl):
+                            url = text[ent.offset : ent.offset + ent.length]
+                        if url:
+                            match = re.search(r"(?:https?://)?t\.me/([a-zA-Z0-9_]{4,})/", url)
+                            if match:
+                                found_group = match.group(1)
+                                break
+
+            if found_uid and found_group:
+                target_data = {
+                    "type": "id_member_lookup",
+                    "user_id": found_uid,
+                    "group": found_group
+                }
+                trigger_type = "ID+公开群反查"
+
+        # 1. 按钮提取 (优先级2)
+        if not target_data and msg.buttons:
+            for row in msg.buttons:
+                for btn in row:
+                    if btn.url:
+                        match = re.search(r"t\.me/([a-zA-Z0-9_]+)", btn.url)
+                        if match:
+                            target_data = {"type": "username", "value": match.group(1)}
+                            trigger_type = "按钮链接"
+
+        # 2. MessageEntityMention
+        if not target_data and msg.entities:
+            for ent in msg.entities:
+                if isinstance(ent, (MessageEntityMention)):
+                    raw_val = text[ent.offset : ent.offset + ent.length]
+                    if raw_val.startswith("@"):
+                        username = raw_val.lstrip("@")
+                        target_data = {"type": "username", "value": username}
+                        trigger_type = "内容提及(@)"
+                        break
+
+        # 3. 正则匹配 @xxx
+        if not target_data:
+             exclude_list = ["PostBot", "BotFather", "admin"]
+             mentions = re.findall(r"@([a-zA-Z0-9_]{5,})", text)
+             for m in mentions:
+                 if m not in exclude_list:
+                     target_data = {"type": "username", "value": m}
+                     trigger_type = "正则提取(@)"
+                     break
+
+        # 4. 来源回溯逻辑 (兜底)
+        if not target_data:
+            if msg.entities:
+                for ent in msg.entities:
+                    if isinstance(ent, (MessageEntityTextUrl, MessageEntityUrl)):
+                        url = getattr(ent, 'url', None)
+                        if not url and isinstance(ent, MessageEntityUrl):
+                            url = text[ent.offset : ent.offset + ent.length]
+
+                        if url:
+                            match = re.search(r"(?:https?://)?t\.me/([a-zA-Z0-9_]{4,})/(\d+)", url)
+                            if match:
+                                target_data = {
+                                    "type": "link_trace",
+                                    "username": match.group(1),
+                                    "msg_id": int(match.group(2))
+                                }
+                                trigger_type = "内容链接"
+                                break
+
+        if target_data:
+            async with RR_LOCK:
+                active_accounts = get_capable_accounts()
+                if not active_accounts:
+                    global LAST_BUSY_LOG_TIME
+                    if time.time() - LAST_BUSY_LOG_TIME > 60:
+                        logger.warning("⚠️ 没有可用的正常账号分配任务(全员忙碌/满额/冻结)")
+                        LAST_BUSY_LOG_TIME = time.time()
+                    return
+                target_name = active_accounts[RR_INDEX % len(active_accounts)]
+                RR_INDEX += 1
+
+            target_queue = queues[target_name]
+            target_logger = logging.getLogger(target_name)
+
+            display_id = target_data
+            if isinstance(target_data, dict):
+                display_id = target_data.get("value") or target_data.get("username") or target_data.get("user_id")
+
+            logger.info(f"🔀 负载均衡: [{capturer_name}] 捕获[{trigger_type}] -> 分配给 [{target_name}] 处理: {display_id}")
+            await target_queue.put((target_data, target_logger, 0))
+
+    except Exception as e:
+        pass
+
+# ============================================================================
+# 🟢 修改：resolve_entity_smart函数，添加IP并发控制
+# ============================================================================
+@with_ip_concurrency
+@smart_retry(max_retries=2, base_delay=1.0,
+            retry_exceptions=(Exception,),
+            fatal_exceptions=(PeerIdInvalidError, UsernameInvalidError, ChannelPrivateError))
+async def resolve_entity_smart(client, target, logger):
+    """解析实体，带重试机制 (支持 Hash Pack 和 Link Trace)"""
+    async with api_query_sem:
+
+        # 0. 处理 公开群成员无痕反查
+        if isinstance(target, dict) and target["type"] == "id_member_lookup":
+            try:
+                # 获取群组实体 (公开群不需要进群即可获取实体)
+                group_entity = await client.get_input_entity(target["group"])
+
+                # 查询成员 (利用公开群特性)
+                participant = await client(GetParticipantRequest(
+                    channel=group_entity,
+                    participant=target["user_id"]
+                ))
+
+                # 成功获取，返回 User ID
+                return participant.participant.user_id
+
+            except Exception as e:
+                if logger:
+                    logger.warning(f"⚠️ [MemberLookup] 无法在群 {target['group']} 找到 ID {target['user_id']}: {e}")
+                return None
+
+        # 1. 处理 Link Trace (来源链接深度挖掘)
+        if isinstance(target, dict) and target["type"] == "link_trace":
+            group_username = target["username"]
+            msg_id = target["msg_id"]
+
+            try:
+                # 第一步：尝试直接解析群组（检查是否已在群）
+                try:
+                    channel_entity = await client.get_input_entity(group_username)
+                except Exception:
+                    # 如果解析失败，说明不在群里 -> 尝试加入
+                    logger.info(f"➕ [LinkTrace] 工兵未入群，正在加入: {group_username}")
+                    try:
+                        await client(JoinChannelRequest(group_username))
+                        # 等待加入完成
+                        await asyncio.sleep(2)
+                        channel_entity = await client.get_input_entity(group_username)
+                    except Exception as join_e:
+                        logger.warning(f"⚠️ [LinkTrace] 无法进入来源群: {join_e}")
+                        return None
+
+                # 第二步：获取消息
+                msgs = await client.get_messages(channel_entity, ids=msg_id)
+
+                if msgs:
+                    # 获取发送者
+                    sender = await msgs.get_sender()
+
+                    if sender:
+                        try:
+                            # 方案A: 尝试直接获取 InputPeer
+                            return await msgs.get_input_sender()
+                        except:
+                            pass
+
+                        # 方案B: 如果对象里有 access_hash，手动构造
+                        if hasattr(sender, 'access_hash') and sender.access_hash:
+                            return InputPeerUser(user_id=sender.id, access_hash=sender.access_hash)
+
+                        # 方案C: 尝试最后一次完整获取 (FullUserRequest)
+                        try:
+                            full = await client(GetFullUserRequest(sender.id))
+                            if full.users:
+                                u = full.users[0]
+                                if hasattr(u, 'access_hash'):
+                                    return InputPeerUser(user_id=u.id, access_hash=u.access_hash)
+                        except:
+                            pass
+
+                        # 方案D (强力兜底): 如果前面都失败了，利用"我们在同一个来源群"的关系，直接 GetParticipant
+                        try:
+                            logger.info(f"🔗 [LinkTrace] 启动兜底: 尝试直接从群成员列表获取 {sender.id}...")
+                            participant_res = await client(GetParticipantRequest(channel_entity, sender.id))
+                            # 提取结果中的用户对象
+                            if participant_res.users:
+                                u = participant_res.users[0]
+                                if hasattr(u, 'access_hash'):
+                                    return InputPeerUser(user_id=u.id, access_hash=u.access_hash)
+                        except Exception as e:
+                            logger.warning(f"⚠️ [LinkTrace] 兜底查询失败: {e}")
+
+                        # 方案E: 如果都失败了，但我们知道ID，尝试返回 User 对象本身让 telethon 内部处理
+                        return sender
+
+                    else:
+                        logger.warning(f"⚠️ [LinkTrace] 消息存在，但发送者不可见 (可能已销号/匿名)")
+                        return None
+                else:
+                    logger.warning(f"⚠️ [LinkTrace] 消息不存在 (可能已删除): {msg_id}")
+                    return None
+
+            except Exception as e:
+                logger.warning(f"⚠️ [LinkTrace] 解析严重失败: {e}")
+                return None
+
+        # 2. 处理 Hash Pack
+        if isinstance(target, dict):
+            if target["type"] == "username":
+                return await client.get_input_entity(target["value"])
+            elif target["type"] == "hash_pack":
+                return InputPeerUser(user_id=target["id"], access_hash=target["access_hash"])
+
+        async with CACHE_LOCK:
+            if target in ENTITY_CACHE:
+                try:
+                    cached_entity = ENTITY_CACHE[target]
+                    try:
+                        await client.get_input_entity(cached_entity)
+                        return cached_entity
+                    except:
+                        del ENTITY_CACHE[target]
+                except Exception as e:
+                    logging.debug(f"Ignored exception: {e}")
+
+        try:
+            if isinstance(target, str) and target.isdigit():
+                target = int(target)
+
+            entity = await client.get_entity(target)
+            if entity:
+                try:
+                    input_peer = await client.get_input_entity(entity)
+                    async with CACHE_LOCK:
+                        ENTITY_CACHE[target] = input_peer
+                    return input_peer
+                except Exception as e:
+                    logger.warning(f"⚠️ 获取输入实体失败，返回原始实体: {e}")
+                    return entity
+            return None
+        except PeerIdInvalidError:
+            logger.warning(f"⚠️ 无效的Peer ID: {target}")
+            raise
+        except UsernameInvalidError:
+            logger.warning(f"⚠️ 无效的用户名: {target}")
+            raise
+        except ChannelPrivateError:
+            logger.warning(f"⚠️ 频道私密或无法访问: {target}")
+            raise
+        except Exception as e:
+            logger.error(f"❌ 解析实体失败: {target} - {e}")
+            raise
+
+#        📊 全局统计重新计算函数
+def recalculate_global_stats():
+    """重新计算全局统计数据 - 修复版"""
+    # 获取session文件列表
+    if getattr(sys, 'frozen', False):
+        d = os.path.dirname(os.path.abspath(sys.argv[0]))
+    else:
+        d = os.path.dirname(os.path.abspath(__file__))
+
+    files = [f for f in os.listdir(d) if f.endswith(".session")]
+    total_files = len(files)
+
+    # 临时统计变量
+    temp_online = 0
+    temp_banned = 0
+    temp_limited = 0
+    temp_invalid = 0
+
+    # 遍历所有文件判断状态
+    for f in files:
+        name = f.replace(".session", "")
+
+        # 优先级判断状态 (互斥)
+        if name in dead_accounts:
+            temp_banned += 1
+        elif name in account_restriction_dates or name in frozen_accounts:
+            temp_limited += 1
+        elif name in client_instances and client_instances[name].is_connected():
+            temp_online += 1
+        else:
+            # 既没封号，也没受限，也没连接上 -> 视为无效/离线
+            temp_invalid += 1
+
+    # 原子性更新全局变量
+    with GLOBAL_STATS_LOCK:
+        GLOBAL_STATS["total_accounts"] = total_files
+        GLOBAL_STATS["online"] = temp_online
+        GLOBAL_STATS["banned"] = temp_banned
+        GLOBAL_STATS["limited"] = temp_limited
+        GLOBAL_STATS["invalid"] = temp_invalid
+        # ⚠️ 注意：这里不再触碰 sent_human/sent_bot，因为它们是累加的
+
+    return GLOBAL_STATS
+
+# ============================================================================
+# 🟢 修改：start_all_sessions函数，优化启动逻辑
+# ============================================================================
+async def start_all_sessions():
+    global concurrency_sem, replied_users, account_states, send_task_sem, api_query_sem
+
+    # 🟢 新增：启动前网络检测
+    logging.info("🌐 正在检查网络连接...")
+    if not check_network_availability():
+        logging.error("❌ 无法连接到互联网 (公共DNS不可达)")
+        if ui_root:
+            ui_root.after(0, lambda: messagebox.showerror("网络错误", "无法连接到互联网，请检查本地网络设置！"))
+        return
+
+    # 🟢 预加载代理缓存
+    logging.info("🌐 正在预加载代理缓存...")
+    await proxy_manager.load_proxies()
+    
+    # 初始化信号量（基于IP数量动态调整）
+    proxies = await proxy_manager.load_proxies()
+    if proxies:
+        # 计算最大并发数：每个IP最多1个并发
+        unique_ips = len(set(f"{p['ip']}:{p['port']}" for p in proxies))
+        max_concurrent = min(unique_ips, 10)  # 不超过10个并发
+        logging.info(f"📊 检测到 {unique_ips} 个唯一IP，设置最大并发数: {max_concurrent}")
+    else:
+        max_concurrent = 3  # 无代理时降低并发
+        logging.info(f"📊 无代理，设置最大并发数: {max_concurrent}")
+    
+    concurrency_sem = asyncio.Semaphore(max_concurrent)
+    login_sem = asyncio.Semaphore(LOGIN_CONCURRENCY)
+    send_task_sem = asyncio.Semaphore(SEND_TASK_CONCURRENCY)
+    api_query_sem = asyncio.Semaphore(API_QUERY_CONCURRENCY)
+
+    account_states = {}
+
+    # 🟢 加载历史全局统计
+    load_global_stats()
+
+    # 清空回复记录
+    try:
+        json.dump([], open(REPLIED_FILE, "w", encoding="utf-8"))
+        replied_users = [] # List
+        logging.info("🗑️ 清空记录")
+    except Exception as e:
+        logging.debug(f"Ignored exception: {e}")
+
+    # 路径处理
+    if getattr(sys, 'frozen', False): d = os.path.dirname(os.path.abspath(sys.argv[0]))
+    else: d = os.path.dirname(os.path.abspath(__file__))
+
+    files = [f for f in os.listdir(d) if f.endswith(".session")]
+    proxies_count = len(proxies) if proxies else 0
+
+    if not files:
+        logging.warning("⚠️ 未检测到任何 .session 文件！")
+        if ui_root:
+            ui_root.after(0, lambda: messagebox.showwarning("没有找到账号", "⚠️ 未检测到 .session 账号文件！"))
+        return
+    
+
+    # 初始化基础统计
+    # 改为同步锁写法
+    with GLOBAL_STATS_LOCK:
+        GLOBAL_STATS["total_accounts"] = len(files)
+        GLOBAL_STATS["proxy_count"] = proxies_count
+        
+        # 🟢 新增：初始化今日统计
+        today = datetime.now().strftime("%Y-%m-%d")
+        # 如果今日统计不存在，从各个账号的统计中累加
+        total_human_today = 0
+        total_bot_today = 0
+        
+        for f in files:
+            name = f.replace(".session", "")
+            try:
+                st = load_account_status(name)
+                # 检查是否是今日的数据
+                last_reset = datetime.fromisoformat(st.get("last_reset_time", datetime.now().isoformat()))
+                if last_reset.date() == datetime.now().date():
+                    total_human_today += st.get("messages_sent_human", 0)
+                    total_bot_today += st.get("messages_sent_bot", 0)
+            except:
+                pass
+        
+        GLOBAL_STATS["sent_human"] = total_human_today
+        GLOBAL_STATS["sent_bot"] = total_bot_today
+        GLOBAL_STATS["total_sent_today"] = total_human_today + total_bot_today
+        
+    update_global_stats_ui() # 立即刷新一次显示总数
+
+    logging.info(f"📋 检测到 {len(files)} 个 Session 文件，准备并发启动...")
+
+    start_tasks = []
+
+    async def launch_one_account(sf):
+        name = sf.replace(".session", "")
+        try:
+            st = load_account_status(name)
+            dev = get_sticky_device_config(name)
+            # 🟢 修复：加载时显示真实数据，而不是0
+            sent_h = st.get("messages_sent_human", 0)
+            sent_b = st.get("messages_sent_bot", 0)
+            update_ui_status(name, status="⏳ 排队中...", sent_human=sent_h, sent_bot=sent_b, device_name=dev['model'], proxy_info="Wait...")
+
+            async with login_sem:
+                client = await create_client(sf, d, name)
+
+            if client is None:
+                update_ui_status(name, status="❌ 账号无效/代理耗尽")
+                # 标记为无效，不加入 client_instances
+                update_global_stats_ui() # 刷新统计
+                return
+
+            if not await client.is_user_authorized():
+                update_ui_status(name, status="❌ 未授权")
+                dead_accounts.add(name)
+                update_global_stats_ui() # 刷新统计
+                return
+
+            # 连接成功，准备显示
+            final_proxy = get_bound_proxy(name, proxies)
+            p_str = f"{final_proxy['ip']}:{final_proxy['port']}" if final_proxy else "Direct"
+
+            update_ui_status(name, status="🔍 体检中...", proxy_info=p_str)
+            await _check_status(name, client) # 检查是否封号/受限
+
+            me = await client.get_me()
+            full_name = f"{me.first_name} {me.last_name or ''}"
+
+            # --- 核心修改：无论账号状态如何（只要已授权且已连接），都加入实例列表并保持连接 ---
+            client_instances[name] = client
+            queues[name] = asyncio.Queue()
+
+            asyncio.create_task(queue_processor(name, queues[name], logging.getLogger(name)))
+
+            @client.on(events.NewMessage(incoming=True))
+            async def private_message_handler(event):
+                await handle_private_message(event, name)
+
+            client.add_event_handler(
+                lambda e: handle_message(client, e, name, queues[name], logging.getLogger(name)),
+                events.NewMessage(incoming=True)
+            )
+            asyncio.create_task(client.run_until_disconnected())
+
+            # 🟢【修复逻辑】
+            # 1. 更新基础信息 (不覆盖状态)
+            update_ui_status(name, nickname=full_name, device_name=dev['model'], proxy_info=p_str)
+
+            # 2. 优先级状态检查
+            if name in dead_accounts:
+                update_ui_status(name, status="❌ 封号")
+            elif name in frozen_accounts:
+                f_time = frozen_accounts[name].strftime("%H:%M:%S")
+                update_ui_status(name, status=f"❄️ 冻结至 {f_time}")
+            elif name in account_restriction_dates:
+                r_time = account_restriction_dates[name].strftime("%d日%H时")
+                update_ui_status(name, status=f"⏳ 受限至 {r_time}")
+            else:
+                # 只有无异常才设为在线，并初始化计数 (使用真实数据)
+                update_ui_status(name, status="✅ 在线", sent_human=sent_h, sent_bot=sent_b)
+
+            update_global_stats_ui()
+
+        except Exception as e:
+            logging.error(f"❌ [{name}] 启动异常: {e}")
+            update_ui_status(name, status="⚠️ 启动失败")
+            update_global_stats_ui()
+
+    # 创建所有任务
+    for f in files:
+        start_tasks.append(asyncio.create_task(launch_one_account(f)))
+
+    if start_tasks:
+        await asyncio.gather(*start_tasks)
+
+    # 最终确保统计一致
+    await asyncio.sleep(0.5)
+    recalculate_global_stats()
+    update_global_stats_ui()
+
+    update_status_msg("🔴 就绪 - 等待开始", "red")
+    logging.info(f"🏁 初始化完成。在线账号: {GLOBAL_STATS['online']} / {GLOBAL_STATS['total_accounts']}")
+    logging.info(f"📊 今日统计: 私信 {GLOBAL_STATS['sent_human']} 条 | Bot {GLOBAL_STATS['sent_bot']} 条")
+
+async def queue_processor(name, queue, logger):
+    while SYSTEM_RUNNING:
+        # 移除 event.wait() 的硬阻塞，改用循环判断
+        if not SEND_EVENT.is_set():
+            await asyncio.sleep(1)
+            continue
+
+        try:
+            # 引入 2秒超时，防止队列为空时线程卡死，无法响应停止信号
+            target, task_logger, hop_count = await asyncio.wait_for(queue.get(), timeout=2.0)
+        except asyncio.TimeoutError:
+            continue # 超时说明队列空，继续循环检查 SYSTEM_RUNNING
+        except Exception:
+            break
+
+        # 1. 死号直接丢弃
+        if name in dead_accounts:
+            queue.task_done()
+            logger.info(f"🛑 [{name}] 账号被封禁，任务丢弃")
+            continue
+
+        # 2. 冻结检查 (懒惰解冻已在 get_capable_accounts 执行，这里防并发)
+        if name in frozen_accounts:
+            freeze_time = frozen_accounts[name]
+            if datetime.now() < freeze_time:
+                logger.info(f"🛑 [{name}] 账号冻结中，任务转交...")
+                await reassign_task(target, hop_count, exclude_name=name)
+                queue.task_done()
+                continue
+            else:
+                del frozen_accounts[name]
+
+        # 3. 限制检查
+        if name in account_restriction_dates:
+            limit_time = account_restriction_dates[name]
+            if datetime.now() < limit_time:
+                logger.info(f"🛑 [{name}] 账号受限中，任务转交...")
+                await reassign_task(target, hop_count, exclude_name=name)
+                queue.task_done()
+                continue
+            else:
+                del account_restriction_dates[name]
+
+        # 4. 满额检查 (最后防线)
+        capable_accounts = get_capable_accounts()
+        if name not in capable_accounts:
+            logger.info(f"🛑 [{name}] 状态异常(可能满额)，任务转交...")
+            await reassign_task(target, hop_count, exclude_name=name)
+            queue.task_done()
+            continue
+
+        # 🟢 增加处理间隔，缓解 Too many requests
+        await asyncio.sleep(random.uniform(2, 5))
+
+        # 检查是否为重试任务
+        def serialize_task(t):
+            try:
+                if isinstance(t, dict):
+                    return json.dumps(t, sort_keys=True, ensure_ascii=False)
+                return str(t)
+            except:
+                return repr(t)
+
+        serialized_target = serialize_task(target)
+        task_key = f"{name}_{serialized_target}"
+        retry_count = failed_tasks.get(task_key, 0)
+
+        if retry_count > MAX_RETRY_COUNT:
+            # 超过最大重试次数，放弃任务
+            logger.warning(f"🛑 [{name}] 任务 {target} 重试{retry_count}次后仍然失败，放弃")
+            if task_key in failed_tasks: del failed_tasks[task_key]
+            queue.task_done()
+            continue
+
+        status = TASK_RETRY
+        try:
+            status = await send_postbot(client_instances[name], target, name, logger)
+        except Exception as e:
+            logger.error(f"❌ [{name}] 处理任务 {target} 时发生异常: {e}")
+
+        if status == TASK_SUCCESS:
+            async with MANUAL_COUNTERS_LOCK:
+                MANUAL_COUNTERS["done"] += 1
+            update_manual_counter_ui()
+
+            if task_key in failed_tasks:
+                del failed_tasks[task_key]
+
+        elif status == TASK_DROP:
+            # 🟢 彻底丢弃
+            logger.warning(f"🗑️ [{name}] 任务 {target} 无法发送，丢弃！")
+            if task_key in failed_tasks:
+                del failed_tasks[task_key]
+
+        else: # TASK_RETRY
+            # 任务失败
+            # 1. 检查账号是否因本次发送"阵亡"了
+            current_capable = get_capable_accounts()
+            if name not in current_capable:
+                logger.info(f"🔄 [{name}] 失败，账号冷却(冻结/满额)，转交再试一次...")
+                # 这种情况不增加 hop_count，因为是账号问题
+                await reassign_task(target, hop_count, exclude_name=name)
+            else:
+                # 2. 账号健康但发送失败（可能是对方拒收/隐私/网络超时）
+                # 增加 hop_count，转给别人试试
+                retry_count += 1
+                if retry_count <= MAX_RETRY_COUNT:
+                    logger.info(f"🔄 [{name}] 任务失败重试...")
+                    failed_tasks[task_key] = retry_count
+
+                    # 重新放入队列（延迟重试）
+                    await asyncio.sleep(random.uniform(2, 4))
+                    await queue.put((target, task_logger, hop_count))
+                else:
+                    logger.info(f"🔄 [{name}] 本地重试失败，尝试转交他人...")
+                    await reassign_task(target, hop_count, exclude_name=name)
+                    if task_key in failed_tasks:
+                        del failed_tasks[task_key]
+
+        queue.task_done()
+
+# ============================================================================
+# 🟢 新增：每日计数验证函数
+# ============================================================================
+async def validate_daily_counts():
+    """验证并修复所有账号的每日计数"""
+    logging.info("🔍 正在验证每日计数准确性...")
+    base_dir = get_base_dir()
+    files = [f.replace(".session", "") for f in os.listdir(base_dir) if f.endswith(".session")]
+    
+    today = datetime.now().date()
+    total_fixed = 0
+    
+    for name in files:
+        try:
+            st = load_account_status(name)
+            last_reset = datetime.fromisoformat(st.get("last_reset_time", datetime.now().isoformat()))
+            
+            # 如果最后重置日期不是今天，强制重置
+            if last_reset.date() < today:
+                st["messages_sent_human"] = 0
+                st["messages_sent_bot"] = 0
+                st["last_reset_time"] = datetime.now().isoformat()
+                save_account_status(st, name)
+                total_fixed += 1
+                
+                # 更新内存中的状态
+                if name in account_states:
+                    account_states[name]["sent_human"] = 0
+                    account_states[name]["sent_bot"] = 0
+                
+                update_ui_status(name, sent_human=0, sent_bot=0)
+                
+        except Exception as e:
+            logging.error(f"❌ 验证账号 {name} 失败: {e}")
+    
+    logging.info(f"✅ 验证完成，修复了 {total_fixed} 个账号的计数")
+    return total_fixed
+
+# ============================================================================
+# 🟢 修改：午夜清零任务，优化每日限额重置
+# ============================================================================
+async def run_midnight_stats_reset_task():
+    """午夜定时任务：每天0点自动清零发送计数（修复版）"""
+    logging.info("⏰ 午夜清零任务已启动")
+    while True:
+        try:
+            now = datetime.now()
+            # 计算下一个午夜（明天 00:00:00）
+            next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            
+            # 计算需要睡眠的秒数
+            sleep_seconds = (next_midnight - now).total_seconds()
+            
+            # 如果已经过了0点，立即执行
+            if sleep_seconds < 0:
+                sleep_seconds = 0
+            
+            logging.info(f"⏳ 距离每日数据重置还有 {sleep_seconds/3600:.1f} 小时")
+            
+            # 睡觉等待
+            await asyncio.sleep(sleep_seconds)
+            
+            # 🟢 确保精确到00:00:05后执行，防止时间误差
+            await asyncio.sleep(5)
+            
+            logging.info("🕛 午夜已到，开始重置所有账号的每日发送计数...")
+            
+            # --- 执行清零逻辑 ---
+            base_dir = get_base_dir()
+            files = [f.replace(".session", "") for f in os.listdir(base_dir) if f.endswith(".session")]
+            
+            reset_count = 0
+            for name in files:
+                try:
+                    # 读取状态
+                    st = load_account_status(name)
+                    
+                    # 🟢 强制重置今日计数
+                    st["messages_sent_human"] = 0
+                    st["messages_sent_bot"] = 0
+                    st["last_reset_time"] = datetime.now().isoformat()
+                    
+                    # 保存状态
+                    save_account_status(st, name)
+                    reset_count += 1
+                    
+                    # 更新UI显示
+                    update_ui_status(name, sent_human=0, sent_bot=0)
+                    
+                except Exception as e:
+                    logging.error(f"❌ [MidnightReset] 重置账号 {name} 失败: {e}")
+            
+            # 🟢 重置全局统计
+            with GLOBAL_STATS_LOCK:
+                GLOBAL_STATS["sent_human"] = 0
+                GLOBAL_STATS["sent_bot"] = 0
+                GLOBAL_STATS["total_sent_today"] = 0
+            
+            # 保存全局统计
+            save_global_stats(GLOBAL_STATS)
+            update_global_stats_ui()
+            
+            logging.info(f"✅ 每日计数清零完成！重置了 {reset_count} 个账号")
+            
+            # 🟢 清理缓存，强制重新加载最新计数
+            for name in files:
+                if name in account_states:
+                    account_states[name]["sent_human"] = 0
+                    account_states[name]["sent_bot"] = 0
+            
+            # 等待24小时后再执行下一次
+            await asyncio.sleep(86400 - 10)  # 减10秒防止误差
+            
+        except Exception as e:
+            logging.error(f"❌ 午夜任务循环发生错误: {e}")
+            await asyncio.sleep(60)
+
+async def main():
+    logging.info("🚀 启动...")
+    
+    # 🟢 启动时验证每日计数
+    await validate_daily_counts()
+    
+    await start_all_sessions()
+    
+    # 🟢 启动午夜清零任务
+    asyncio.create_task(run_midnight_stats_reset_task())
+    
+    # 🟢 每6小时验证一次计数
+    async def periodic_validation():
+        while True:
+            await asyncio.sleep(6 * 3600)  # 6小时
+            await validate_daily_counts()
+    
+    asyncio.create_task(periodic_validation())
+    
+    while True:
+        await asyncio.sleep(3600)
+
+def on_tree_click(event):
+    if not account_tree: return
+    row_id = account_tree.identify_row(event.y)
+    column_id = account_tree.identify_column(event.x)
+
+    if not row_id: return
+    if column_id == "#7":
+        values = account_tree.item(row_id, "values")
+        if not values or len(values) < 7: return
+        session_name = values[0]
+        action_text = values[6] if len(values) > 6 else ""
+        if "删除" in action_text:
+            delete_selected_account(session_name)
+
+def delete_selected_account(session_name):
+    if not messagebox.askyesno("确认删除", f"确定要删除账户 [{session_name}] 吗？\n\n这将：\n1. 断开连接并停止所有任务\n2. 删除本地的 .session 文件\n3. 从列表中移除"): 
+        return
+    if main_loop:
+        asyncio.run_coroutine_threadsafe(perform_account_deletion(session_name), main_loop)
+    else:
+        safe_showerror("错误", "程序未完全启动")
+
+async def perform_account_deletion(session_name):
+    """执行账号删除操作"""
+    try:
+        # 1. 断开连接
+        if session_name in client_instances:
+            client = client_instances[session_name]
+            if client.is_connected():
+                await client.disconnect()
+            
+            # 从实例列表中移除
+            del client_instances[session_name]
+        
+        # 2. 从队列中移除
+        if session_name in queues:
+            del queues[session_name]
+        
+        # 3. 从各种状态列表中移除
+        dead_accounts.discard(session_name)
+        if session_name in frozen_accounts:
+            del frozen_accounts[session_name]
+        if session_name in account_restriction_dates:
+            del account_restriction_dates[session_name]
+        active_watchers.discard(session_name)
+        
+        # 4. 删除session文件
+        session_file = os.path.join(get_base_dir(), f"{session_name}.session")
+        if os.path.exists(session_file):
+            os.remove(session_file)
+        
+        # 5. 删除状态文件
+        status_file = f"account_status_{session_name}.json"
+        if os.path.exists(status_file):
+            os.remove(status_file)
+        
+        # 6. 从UI中移除
+        if ui_root and account_tree:
+            def _remove():
+                if account_tree.exists(session_name):
+                    account_tree.delete(session_name)
+                    update_global_stats_ui()
+            
+            ui_root.after(0, _remove)
+        
+        logging.info(f"🗑️ 账号 [{session_name}] 已成功删除")
+        safe_showinfo("成功", f"账号 [{session_name}] 已成功删除")
+        
+    except Exception as e:
+        logging.error(f"❌ 删除账号 [{session_name}] 失败: {e}")
+        safe_showerror("错误", f"删除账号失败: {e}")
+
+def on_warmup_btn_click():
+    """一键养号按钮点击事件"""
+    logging.info("🖱️ 指令已接收: 准备执行一键养号...")
+    if main_loop:
+        asyncio.run_coroutine_threadsafe(run_auto_warmup_task(), main_loop)
+    else:
+        safe_showerror("错误", "程序尚未完全启动")
+
+# 启动GUI
+if __name__ == "__main__":
+    # 检查并创建必要的文件
+    if not os.path.exists("replied_users.json"):
+        with open("replied_users.json", "w", encoding="utf-8") as f:
+            json.dump([], f)
+    
+    # 启动事件循环
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    
+    # 启动GUI
+    start_gui(loop)
